@@ -1,0 +1,35 @@
+# Paper 4 reproduction environment — exact versions used to produce the
+# manuscript results (Python 3.11). Install into a fresh venv/conda env:
+#     python -m venv .venv && source .venv/bin/activate
+#     pip install -r requirements.txt
+#
+# torch / torch-geometric: the pinned wheels are CPU builds; for CUDA install
+# the matching build from https://pytorch.org and https://pyg.org first, then
+# `pip install -r requirements.txt` for the rest.
+
+numpy==1.26.4
+pandas==2.2.3
+scipy==1.16.2
+scikit-learn==1.8.0
+xgboost==2.1.3
+shap==0.47.0
+matplotlib==3.10.9
+seaborn==0.13.2
+statsmodels==0.14.6
+networkx==3.6.1
+pyarrow==23.0.1
+
+# causal discovery
+tigramite==5.2.10.1
+gcastle==1.0.4
+
+# graph-attention model (MAGNET)
+torch==2.5.1
+torch-geometric==2.6.1
+
+# Layer-1 thermodynamics (step 07 only; bundles the IPhreeqc engine)
+phreeqpy==0.6.0
+
+# Driver extraction (step 10 only; needs a Google Earth Engine account).
+# Outputs are pre-shipped in data/processed/, so this is optional.
+earthengine-api==1.5.12

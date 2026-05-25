@@ -1,0 +1,18 @@
+# Generated outputs (regenerate with `python paper4_pipeline.py --all --active`)
+output/
+# Runtime-created folder for the journal-portal packaging step (32)
+Draft/
+
+# Large bundled data lives on Zenodo, not in git.
+# Unpack the Zenodo archive into ./data before running.
+data/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# macOS
+.DS_Store
+._*
