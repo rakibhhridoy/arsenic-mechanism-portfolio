@@ -1,5 +1,47 @@
 # Reproduction verification log
 
+## Scientific Reports resubmission (verified 2026-12-16)
+
+`python paper4_pipeline.py --all --active` was run in a fresh sandbox holding
+only `paper4_pipeline.py` and a copy of `data/` (macOS, Python 3.11, CPU).
+It ran steps 01-03, 12-13 and 35-41 (including the flag variants 37n and 39c)
+and exited 0. Every table and Supplementary Table the revised manuscript draws
+on was then compared with the tables the manuscript was written from:
+
+| Output | Step | Result |
+|---|---|---|
+| `ca_T01`-`ca_T07`, `ca_summary.md` (comparability audit) | 35 | identical |
+| `pp_T01`-`pp_T04` (PCMCI+ point estimates, block bootstrap, heterogeneity, strata) | 36 | identical |
+| `data/processed/tier_C_decadal_wide_v2.parquet` (223 wells) | 36 | identical |
+| `cr_T01`-`cr_T04` (classifier audit, 100-draw null) | 37 | identical |
+| `cr_T03`/`cr_T04` `_null1000` (1000-draw null) | 37n | identical |
+| `ir_T01`-`ir_T04` (ion ratios, BEX, season-matched) | 38 | identical |
+| `lr_T01`, `lr_T02` (log-ratio vs difference) | 39 | identical |
+| `lr_T01_cbe`, `lr_T02_cbe` (CBE-passing wells) | 39c | identical |
+| `si_T1`-`si_T12` (Supplementary Tables, LaTeX) | 41 | identical |
+| Figs 1-4, Fig. S1 | 40 | same content; image size differs by a few pixels from tight-bbox cropping |
+
+Comparison: numeric columns max |difference| = 0 and text columns equal;
+`.tex`/`.md` byte-identical. Only the run logs differ (timestamps).
+
+Headline values reproduced (all from the tables above):
+- PCMCI+ primary specification, pooled seasonal cohort (n = 866), spatial-block
+  stability: Fe 0.84, PO4 0.875; permutation-null adjacency rate 0.026 (step 36).
+- Method-bias check (step 39): difference form Fe 0.85, PO4 0.775; log-ratio form
+  Fe 0.89 / 0.60 / 0.75 (all / Z1 / Z4), PO4 0.375 (all) and 0.54 (Z4).
+- Classifier, leave-one-zone-out As > 50: persistence AUC 0.795, published RF 0.792;
+  RF spatial-block 0.857; RF without wet-season As 0.72 (LOZO) / 0.79 (block).
+- SHAP 1000-draw null: pooled HCO3 q = 0.013; three-method convergence J = 0.25, p = 0.51.
+
+---
+
+## Earlier version (Nature Water submission, verified 2026-05-25)
+
+The section below verifies the earlier version. Its PCMCI zone portfolio,
+MAGNET, PHREEQC, projection and transfer results are withdrawn in the revised
+manuscript; the steps still reproduce as recorded.
+
+
 Every headline statistic in the manuscript was re-derived by running
 `paper4_pipeline.py` from the bundled raw data on a clean checkout.
 

@@ -1,37 +1,45 @@
-# A regime-specific mechanism portfolio for arsenic mobilization in coastal Bangladesh
+# Seasonal iron–arsenic coupling and decadal freshening in coastal Bangladesh groundwater
 
-Reproduction package for the manuscript submitted to *Nature Water*
-(NATWATER-26-1666). This repository reproduces **every headline statistic,
-table, and figure** in the paper, starting from the raw source data.
+Reproduction package for the manuscript *"Seasonal iron–arsenic coupling and
+decadal freshening in coastal Bangladesh groundwater: a comparability-audited
+repeat-sampling study"* (resubmitted to *Scientific Reports*). It reproduces
+every statistic, table and figure in the revised manuscript and its
+Supplementary Information, starting from the source data.
 
-- **Code** → this repository (single entry point: `paper4_pipeline.py`).
-- **Data** → archived on Zenodo (`data/` below); unpack it into the repo root.
+This revision supersedes an earlier version of the paper titled *"A
+regime-specific mechanism portfolio for arsenic mobilization in coastal
+Bangladesh"*. The analysis steps behind that version are kept in the pipeline
+for transparency and are flagged **`W` withdrawn** (see §3). The code as first
+submitted is tagged `v1-natwater-submission`.
+
+- **Code**: this repository (single entry point `paper4_pipeline.py`).
+- **Data**: archived on Zenodo (`data/` below). Unpack it into the repo root.
 
 ---
 
 ## 1. What's here
 
 ```
-paper4_pipeline.py     ← single-file pipeline: all 37 analysis steps + config
-requirements.txt       ← pinned Python 3.11 environment
-README.md              ← this file
-ENVIRONMENT.md         ← platform notes, GEE / PHREEQC caveats, runtimes
-data/                  ← (from Zenodo) raw + processed inputs, ~47 MB
+paper4_pipeline.py     single-file pipeline: all numbered analysis steps + config
+requirements.txt       pinned Python 3.11 environment
+README.md              this file
+ENVIRONMENT.md         platform notes, GEE / PHREEQC caveats, runtimes
+VERIFICATION.md        manuscript number -> reproduced value, side by side
+data/                  (from Zenodo) raw + processed inputs
   raw/
-    bangladesh/        ← Paper-3 harmonized + matched-well + PHREEQC tables
-    phreeqc/           ← wateq4f.dat thermodynamic database
-    brgm_ades/         ← BRGM ADES (France) paired-well vectors
-    usgs_nwis/         ← 51 USGS NWIS (USA) per-state result parquets
-  processed/           ← pre-computed tier cohorts, GEE drivers, PHREEQC SIs
-output/                ← created on run: tables/ and figures/
+    bangladesh/        2012-13 BWDB records, harmonized 2012-13 and 2020-21
+                       tables, matched-well table, PHREEQC table
+    gis/               bgd_districts.geojson: NOT shipped (GADM licence);
+                       download it yourself, see section 4
+    phreeqc/           wateq4f.dat                         (withdrawn steps)
+    brgm_ades/         BRGM ADES (France) paired-well vectors (withdrawn steps)
+    usgs_nwis/         USGS NWIS (USA) per-state results     (withdrawn steps)
+  processed/           tier cohorts, GEE drivers, PHREEQC SIs
+output/                created on run: tables/ and figures/
 tools/
-  build_single_file.py ← how paper4_pipeline.py was assembled from scripts/
-  manifest.md          ← provenance: which step makes which table/figure
+  build_single_file.py how paper4_pipeline.py is assembled from scripts/
+  manifest.md          which step makes which table / figure
 ```
-
-The 34 original numbered scripts plus `config.py` / `zone_config.py` were
-concatenated into `paper4_pipeline.py`; `tools/build_single_file.py` documents
-that transform exactly.
 
 ## 2. Quick start
 
@@ -39,89 +47,63 @@ that transform exactly.
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
-python paper4_pipeline.py --list          # show all steps + statuses
-python paper4_pipeline.py --all --active  # run the full headline pipeline (recommended)
-python paper4_pipeline.py --all           # also run deprecated ablation branches
-python paper4_pipeline.py --step 06       # run a single step
-python paper4_pipeline.py --from 12       # run from step 12 onward
+python paper4_pipeline.py --list          # all steps + statuses
+python paper4_pipeline.py --all --active  # revised-manuscript pipeline (recommended)
+python paper4_pipeline.py --step 36       # one step
 ```
 
-Outputs land in `output/tables/*.csv` and `output/figures/*.png`. Override the
-data/output roots with the `PAPER4_DATA_ROOT` / `PAPER4_OUTPUT_ROOT`
-environment variables.
+Outputs land in `output/tables/` (CSV, plus the LaTeX fragments of
+Supplementary Tables S1–S12) and `output/figures/` (Figs 1–4, Fig. S1).
+Override the data / output roots with `PAPER4_DATA_ROOT` / `PAPER4_OUTPUT_ROOT`.
 
-## 3. Pipeline layers (maps to the paper's Methods M1–M9)
+## 3. Pipeline and the revised manuscript
 
-| Steps | Layer / result | Paper section |
-|------:|----------------|---------------|
-| 01–03 | Cohort build, zone/QC, bulk-change EDA | M1, Results §1 |
-| 04–06, 08 | PCMCI causal discovery + zone stratification (**H1**) | M3, Results §2–4 |
-| 07 | PHREEQC saturation indices (**P2**) | M2, Results §1 |
-| 09–11 | Well coordinates + GEE driver extraction | M4 inputs |
-| 12–13 | Regression + classification baselines | M7 |
-| 14–19 | MAGNET architecture progression (14–17, 19 deprecated) | M4 |
-| 18 | MAGNET v3 endpoint classifier (headline) | M4–M6 |
-| 20b | Three-way attribution convergence (**H2**) | M5, Results §5 |
-| 21b | 2030 rank projection (**P1**) | M8, Results §7 |
-| 22b–26 | Cross-regime transfer: BRGM + NWIS (**H3**) | M9, Results §6 |
-| 27–34 | Manuscript figure rebuilds + packaging | — |
+| Step | What it does | Manuscript |
+|-----:|--------------|------------|
+| 01–03 | Cohort build (Tier B seasonal 2020–21; Tier C decadal 2012–13 vs 2021), zone assignment, QC | Methods: cohort construction |
+| 12–13 | Baseline classifiers (the earlier version's RF; re-checked in 37) | SI Note 1 |
+| 35 | Comparability audit: cohort flow, sampling calendar, charge-balance error, season-matched paired change, arsenic field-kit intervals | Results: comparability; Fig. 2; Tables S1, S2, S7 |
+| 36 | PCMCI+ (contemporaneous) primary specification, eight-specification grid, spatial-block bootstrap, permutation null, zone and depth heterogeneity | Results: seasonal arsenic links; Fig. 3a–b; Tables S3–S5 |
+| 37, 37n | Classifier audit: persistence baseline, leave-zone-out vs spatial-block AUC, SHAP against a within-zone permutation null (100 and 1000 draws) | Results: endpoint classification; Fig. S1; Table S9; SI Note 1 |
+| 38 | Ion ratios (Na/Cl, base-exchange index, CAI-1), season-matched decadal comparisons | Results: decadal change; Fig. 4; Tables S8, S12 |
+| 39, 39c | Log-ratio vs difference form of change (method-bias check); repeat on charge-balance-passing wells | Fig. 3c; Table S6 |
+| 40 | Figures 1–4 and Fig. S1 | — |
+| 41 | Supplementary Tables S1–S12 | — |
 
-Each step carries a status, shown in `--list`:
+Step statuses in `--list`:
 
-- **(active)** — part of the headline pipeline; run by `--all` and `--active`.
-- **`P` provenance** — regenerates a file already shipped in `data/processed/`
-  and needs an external service or the raw `.bak` input (07 PHREEQC engine;
-  09–11 Google Earth Engine driver build). Skipped by `--all` unless you pass
-  `--include-provenance`.
-- **`D` deprecated** — ablation branch retained for transparency (As-included
-  leakage variants; MAGNET pretraining recipes that hurt performance).
-  Documented in the paper as negative results / diagnostics, **not** used for
-  any headline claim. Run by `--all`; skipped by `--active`.
-- **`K` packaging** — composes the main figures into `Figure_1–4.png` for the
-  journal upload portal (step 32). Produces no scientific result and needs the
-  manuscript figure folder; always skipped by `--all`, run explicitly with
-  `--step 32`.
+- **(active)**: part of the revised manuscript; run by `--all --active`.
+- **`W` withdrawn**: analyses of the earlier version that the revised paper
+  withdraws (zone-stratified PCMCI portfolio, MAGNET classifier and
+  three-way attribution, PHREEQC saturation indices, 2030 projection,
+  BRGM / NWIS external transfer, and their figures). The reasons are given in
+  the manuscript Methods ("Analyses withdrawn from the earlier version") and
+  SI Notes 1–2. Skipped by `--active`.
+- **`D` deprecated**: ablation branches of the earlier version. Skipped by `--active`.
+- **`P` provenance**: regenerates a file already shipped in `data/processed/`
+  and needs an external service (07 PHREEQC engine; 09–11 Google Earth
+  Engine). Skipped unless `--include-provenance`.
+- **`K` packaging**: journal-portal figure merge for the earlier submission.
 
-`python paper4_pipeline.py --all --active` runs the complete headline pipeline
-(active steps only) end-to-end from the shipped `data/processed/` inputs.
+## 4. Data sources and licensing
 
-Note: step 21 (raw-probability 2030 projection) is **active** because step 21b
-reframes its per-well output into the headline rank-based projection (P1);
-the manuscript deprecates the *raw probabilities*, not the compute step.
-
-## 4. Two steps that need external services (outputs pre-shipped)
-
-The pipeline is fully reproducible **without** these two steps, because their
-outputs are bundled in `data/processed/`:
-
-- **Step 10 — GEE driver extraction** needs a Google Earth Engine account
-  (`ee.Initialize`). The extracted Sentinel-2 / weather driver tables are
-  shipped as `data/processed/drivers_gee_*.parquet`.
-- **Step 07 — PHREEQC speciation** needs the `phreeqpy` engine (bundled
-  IPhreeqc shared library). It re-runs cleanly if `phreeqpy` installs; the
-  saturation-index outputs are also shipped as
-  `data/processed/*_phreeqc_si_long.parquet`.
-
-## 5. Reproduction status
-
-Headline numbers verified to reproduce from the raw sources on a clean run
-(macOS, Python 3.11, CPU) — see `VERIFICATION.md` for the side-by-side table.
-
-## 6. Data sources & licensing
-
-- **Bangladesh cohort** — 2020/2021 field campaigns (Paper 1 of this series,
-  Zenodo `10.5281/zenodo.19148957`) joined to the 2012–2013 BWDB monitoring
-  baseline (Bangladesh Water Development Board NWRD,
-  http://www.hydrology.bwdb.gov.bd/). Entered here via the Paper-3 harmonized
-  tables in `data/raw/bangladesh/`.
-- **BRGM ADES** (France) — public, https://ades.eaufrance.fr/
-- **USGS NWIS** (USA) — public, https://waterdata.usgs.gov/nwis
-- **WATEQ4F** thermodynamic database — distributed with PHREEQC (USGS).
+- **2020–21 Bangladesh campaigns**: Zenodo `10.5281/zenodo.19148957`.
+- **2012–13 BWDB coastal monitoring network**: Bangladesh Water Development
+  Board and Institute of Water Modelling (2013), *Hydro-geological study and
+  mathematical modelling to identify sites for installation of observation
+  well nests …*, Final Report Vol-1 (Main Report) and Vol-5 (Water Quality),
+  BWDB, Dhaka. Data portal: http://www.hydrology.bwdb.gov.bd/
+- **District boundaries** (Fig. 1 only): GADM 4.1, Bangladesh level 2
+  (https://gadm.org). The GADM licence does not permit redistribution, so the
+  file is not in the Zenodo archive. Download the level-2 GeoJSON for
+  Bangladesh and save it as `data/raw/gis/bgd_districts.geojson` before
+  running step 40.
+- **BRGM ADES** (France), https://ades.eaufrance.fr/; **USGS NWIS** (USA),
+  https://waterdata.usgs.gov/nwis (withdrawn steps only).
 
 Code released under the MIT License (see `LICENSE`).
 
-## 7. Citation
+## 5. Citation
 
-If you use this code or data, please cite the manuscript (citation block to be
-finalised at acceptance) and the Paper 1 data deposit
-(`10.5281/zenodo.19148957`).
+Please cite the manuscript (citation to be added at acceptance) and the
+2020–21 data deposit (`10.5281/zenodo.19148957`).

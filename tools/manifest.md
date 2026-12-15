@@ -70,3 +70,27 @@ Run a step with `python paper4_pipeline.py --step <id>`.
   resamples. The published per-zone stabilities (88 %, 92 %, …) were generated
   at 100. Methods M3's "200 … per cohort" describes the pooled run; see
   `VERIFICATION.md`.
+
+## Scientific Reports resubmission (steps 35-41)
+
+| Manuscript item | Step | Output |
+|---|---|---|
+| Fig. 1 study area | 40 | `rv_F1_study_area.png` |
+| Fig. 2 comparability (calendar, CBE, Na/Cl, As intervals) | 35, 38, 40 | `ca_T02`, `ca_T03`, `ir_T04`, `ca_T07` -> `rv_F2_comparability.png` |
+| Fig. 3 seasonal links (stability heatmap, Fe/PO4 forest, log-ratio) | 36, 39, 40 | `pp_T02`, `pp_T03`, `lr_T02` -> `rv_F3_seasonal_links.png` |
+| Fig. 4 decadal change (ΔCl by pairing, Na/Cl, BEX) | 35, 38, 40 | `ca_T05`, `ir_T04` -> `rv_F4_decadal_change.png` |
+| Fig. S1 classifier audit | 37, 40 | `cr_T02` -> `rv_S1_classifier.png` |
+| Tables S1, S2, S7 | 35, 41 | `ca_T01`, `ca_T03`, `ca_T05` |
+| Tables S3-S5 | 36, 41 | `pp_T01`-`pp_T03` |
+| Table S6 | 39, 39c, 41 | `lr_T0*`, `lr_T0*_cbe` |
+| Tables S8, S12 | 38, 41 | `ir_T01`, `ir_T02`, `ir_T04` |
+| Table S9, SI Note 1 | 37, 37n, 41 | `cr_T0*`, `cr_T0*_null1000` |
+| Table S10 (transfer audit) | 41 | static table documenting unit/code errors in withdrawn steps 22b-26 |
+| Table S11 | 41 | from `tier_B_seasonal_wide.parquet` |
+
+Dependencies: 36 writes `tier_C_decadal_wide_v2.parquet`, read by 38, 40, 41.
+37 reads `bl_T05` (step 13) for its reproduction check and `pp_T02` (step 36).
+
+## Earlier version (steps 01-34)
+
+See the tables above this section for the earlier version's artefacts (now flagged withdrawn where applicable).

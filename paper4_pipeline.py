@@ -5,10 +5,12 @@ paper4_pipeline.py
 ==================
 Single-file analysis pipeline for:
 
-  "A regime-specific mechanism portfolio for arsenic mobilization in coastal
-   Bangladesh"  (Nature Water submission NATWATER-26-1666)
+  "Seasonal iron-arsenic coupling and decadal freshening in coastal Bangladesh
+   groundwater: a comparability-audited repeat-sampling study"
+  (Scientific Reports resubmission; supersedes the earlier "regime-specific
+   mechanism portfolio" version, whose steps are kept and flagged 'withdrawn')
 
-This file concatenates the project's 34 numbered analysis scripts plus the
+This file concatenates the project's numbered analysis scripts (01-41) plus the
 two shared config modules into ONE module. Each original script is exposed as
 a `step_<id>()` function (run in its own namespace to avoid helper-name
 collisions). Shared paths / constants are module-level globals below.
@@ -19,10 +21,13 @@ USAGE
     python paper4_pipeline.py --step 06           # run one step
     python paper4_pipeline.py --from 12           # run that step onward
     python paper4_pipeline.py --all               # run the whole pipeline
-    python paper4_pipeline.py --active            # skip steps flagged deprecated
+    python paper4_pipeline.py --all --active      # resubmission analyses only
+                                                  # (skips deprecated + withdrawn)
 
 DATA LAYOUT (override root with env var PAPER4_DATA_ROOT)
-    data/raw/bangladesh/{new_harmonized,matched_wells_zoned,T10_phreeqc_speciation}.csv
+    data/raw/bangladesh/{new_harmonized,old_harmonized,matched_wells_zoned,
+                         T10_phreeqc_speciation,water_quality_2012_2013}.csv
+    data/raw/gis/bgd_districts.geojson
     data/raw/phreeqc/wateq4f.dat
     data/raw/brgm_ades/ades_vectors.parquet
     data/raw/usgs_nwis/*_results.parquet
@@ -72,6 +77,9 @@ FIG_DIR = FIGURE_DIR
 
 # Raw-source pointers (originally on an external drive; now bundled under data/raw)
 PAPER3_TABLES = RAW_BANGLADESH
+PAPER3_DATA = RAW_BANGLADESH
+OLD_2012_2013 = RAW_BANGLADESH / "water_quality_2012_2013.csv"
+GIS_DISTRICTS = DATA_ROOT / "raw" / "gis" / "bgd_districts.geojson"
 NEW_HARMONIZED = RAW_BANGLADESH / "new_harmonized.csv"
 MATCHED_WELLS_ZONED = RAW_BANGLADESH / "matched_wells_zoned.csv"
 PHREEQC_TABLE = RAW_BANGLADESH / "T10_phreeqc_speciation.csv"
@@ -1096,17 +1104,32 @@ def step_03():
 
 
 # ----------------------------------------------------------------------------
-# Step 04 [active] — Layer 2: pooled PCMCI DAGs + pre-registered hypothesis tests
+# Step 04 [withdrawn] — Layer 2: pooled PCMCI DAGs + pre-registered hypothesis tests
 # source: scripts/04_causal_discovery.py
 # ----------------------------------------------------------------------------
 def step_04():
     """
-    Paper 4 / Step 5 — Causal discovery at TWO scales (PCMCI, contemporaneous).
+    Paper 4 / Step 5 — Causal discovery at TWO scales (PCMCI+, contemporaneous).
 
-    We treat each well's delta-vector as one sample and run PCMCI with tau_max=0
-    (reduces to PC-stable on contemporaneous variables).  Output is a directed
-    acyclic graph at each scale; we then compute an edge-agreement metric to
+    We treat each well's delta-vector as one sample and run PCMCI+ with
+    tau_max=0, i.e. a PC-stable-style search over contemporaneous variables with
+    conditional-independence tests (ParCorr) and collider/orientation rules.
+    Output is a partially directed graph (CPDAG) at each scale: links are either
+    oriented ('-->') or adjacent with the direction not identifiable from the data
+    ('o-o'; 'x-x' = conflicting orientation).  We then compute agreement metrics to
     quantify scale-invariance.
+
+    Why PCMCI+ and not run_pcmci: run_pcmci conditions only on *lagged* parents.
+    With tau_max=0 there are none, so every contemporaneous link is tested with an
+    empty conditioning set -- the MCI values equal the marginal correlations and
+    indirect associations survive as "edges".  (Verified 2026-09-25; the previous
+    version of this script and its outputs are in backup_pre_pcmciplus_20260925/.)
+
+    Edge tables keep the columns parent, child, partial_corr, p_value, Cohort for
+    downstream scripts, plus `link`:
+      '-->'        oriented parent -> child (one row)
+      'o-o'/'x-x'  adjacency, direction not identified (two rows, one per
+                   direction, so filters such as child == "As" still find it)
 
     Pre-registered hypotheses (see paper4_outline.txt)
       H1  PO4 -> As edge present at BOTH seasonal and decadal scales
@@ -1187,42 +1210,59 @@ def step_04():
 
 
     def run_pcmci(X, var_names, alpha=ALPHA, max_cond=MAX_COND):
-        """PCMCI with tau_max=0 (contemporaneous-only PC-stable)."""
+        """PCMCI+ with tau_max=0: contemporaneous PC-stable-style causal discovery."""
         # Tigramite expects shape (T, N) — we use rows-as-time = wells-as-samples
         # and tau_max=0, which means the algorithm does not look back in time at all.
         dataframe = pp.DataFrame(X, var_names=var_names)
         pcmci = PCMCI(dataframe=dataframe,
                       cond_ind_test=ParCorr(significance="analytic"),
                       verbosity=0)
-        results = pcmci.run_pcmci(tau_min=0, tau_max=0, pc_alpha=alpha,
-                                  max_conds_dim=max_cond)
-        # MCI p-values matrix has shape (N, N, tau_max+1).  Index [i, j, 0] is
-        # the partial correlation strength of edge i -> j at tau=0.
+        results = pcmci.run_pcmciplus(tau_min=0, tau_max=0, pc_alpha=alpha,
+                                      max_conds_dim=max_cond)
+        # graph[i, j, 0]: '' none, '-->' i->j, '<--' j->i, 'o-o' adjacent but
+        # unoriented, 'x-x' conflicting orientation.  val/p are from the
+        # conditional-independence test that decided the link.
+        graph = results["graph"][:, :, 0]
         p_mat = results["p_matrix"][:, :, 0]
         val_mat = results["val_matrix"][:, :, 0]
-        return val_mat, p_mat
+        return graph, val_mat, p_mat
 
 
-    def edges_from_matrices(val_mat, p_mat, var_names, alpha=ALPHA):
-        """Return a list of (parent, child, val, p) tuples for surviving edges."""
+    def edges_from_graph(graph, val_mat, p_mat, var_names):
+        """Rows (parent, child, partial_corr, p_value, link) for every link in the graph.
+
+        Oriented links give one row.  Unoriented / conflicting links give one row
+        per direction, flagged by `link`, so they are never read as oriented.
+        """
         edges = []
         n = len(var_names)
         for i in range(n):
             for j in range(n):
-                if i == j:
+                if i == j or graph[i, j] in ("", "<--"):   # '<--' is emitted as j -> i
                     continue
-                if p_mat[i, j] < alpha:
-                    edges.append({
-                        "parent": var_names[i],
-                        "child": var_names[j],
-                        "partial_corr": float(val_mat[i, j]),
-                        "p_value": float(p_mat[i, j]),
-                    })
-        return pd.DataFrame(edges).sort_values("p_value").reset_index(drop=True)
+                edges.append({
+                    "parent": var_names[i],
+                    "child": var_names[j],
+                    "partial_corr": float(val_mat[i, j]),
+                    "p_value": float(p_mat[i, j]),
+                    "link": graph[i, j],
+                })
+        cols = ["parent", "child", "partial_corr", "p_value", "link"]
+        return pd.DataFrame(edges, columns=cols).sort_values("p_value").reset_index(drop=True)
 
 
     def edge_set(df):
         return set(zip(df["parent"], df["child"]))
+
+
+    def skeleton_set(df):
+        """Unordered adjacencies (ignores orientation)."""
+        return {frozenset(p) for p in zip(df["parent"], df["child"])}
+
+
+    def oriented_set(df):
+        return set(zip(df.loc[df["link"] == "-->", "parent"],
+                       df.loc[df["link"] == "-->", "child"]))
 
 
     # ---------------------------------------------------------------- LOAD DATA
@@ -1243,20 +1283,22 @@ def step_04():
 
     # ----------------------------------------------------------------- PCMCI
     print("=" * 70)
-    print(f"PCMCI seasonal (Tier B)  alpha={ALPHA}  max_cond={MAX_COND}")
+    print(f"PCMCI+ seasonal (Tier B)  alpha={ALPHA}  max_cond={MAX_COND}")
     print("=" * 70)
-    val_seas, p_seas = run_pcmci(X_seas, vars_seas)
-    edges_seas = edges_from_matrices(val_seas, p_seas, vars_seas)
+    g_seas, val_seas, p_seas = run_pcmci(X_seas, vars_seas)
+    edges_seas = edges_from_graph(g_seas, val_seas, p_seas, vars_seas)
     edges_seas["Cohort"] = "TierB_seasonal"
-    print(f"  edges surviving alpha={ALPHA}: {len(edges_seas)}")
+    print(f"  adjacencies: {len(skeleton_set(edges_seas))}  "
+          f"(oriented: {len(oriented_set(edges_seas))})")
 
     print("=" * 70)
-    print(f"PCMCI decadal  (Tier C)  alpha={ALPHA}  max_cond={MAX_COND}")
+    print(f"PCMCI+ decadal  (Tier C)  alpha={ALPHA}  max_cond={MAX_COND}")
     print("=" * 70)
-    val_deca, p_deca = run_pcmci(X_deca, vars_deca)
-    edges_deca = edges_from_matrices(val_deca, p_deca, vars_deca)
+    g_deca, val_deca, p_deca = run_pcmci(X_deca, vars_deca)
+    edges_deca = edges_from_graph(g_deca, val_deca, p_deca, vars_deca)
     edges_deca["Cohort"] = "TierC_decadal"
-    print(f"  edges surviving alpha={ALPHA}: {len(edges_deca)}")
+    print(f"  adjacencies: {len(skeleton_set(edges_deca))}  "
+          f"(oriented: {len(oriented_set(edges_deca))})")
 
     edges_seas.to_csv(TABLE_DIR / "ce_T01_seasonal_dag_edges.csv", index=False)
     edges_deca.to_csv(TABLE_DIR / "ce_T02_decadal_dag_edges.csv", index=False)
@@ -1268,21 +1310,30 @@ def step_04():
     print("=" * 70)
     print("DAG-agreement / scale-invariance metric")
     print("=" * 70)
-    S = edge_set(edges_seas)
-    D = edge_set(edges_deca)
-    both = S & D
-    seas_only = S - D
-    deca_only = D - S
+    # Agreement is measured on the SKELETON (adjacencies), because orientation is
+    # only partly identifiable; oriented agreement is reported separately.
+    S = skeleton_set(edges_seas)
+    D = skeleton_set(edges_deca)
+    shared_adj = S & D
     union = S | D
-    jaccard = len(both) / len(union) if union else 0.0
+    jaccard = len(shared_adj) / len(union) if union else 0.0
+    # `both` holds the (parent, child) rows whose adjacency is shared, used below and
+    # for highlighting in the figures.
+    both = {e for e in edge_set(edges_seas) | edge_set(edges_deca) if frozenset(e) in shared_adj}
+    OS, OD = oriented_set(edges_seas), oriented_set(edges_deca)
+    o_union = OS | OD
 
     agreement_rows = [
         {"metric": "n_edges_seasonal", "value": len(S)},
         {"metric": "n_edges_decadal", "value": len(D)},
-        {"metric": "n_edges_both", "value": len(both)},
-        {"metric": "n_edges_seasonal_only", "value": len(seas_only)},
-        {"metric": "n_edges_decadal_only", "value": len(deca_only)},
+        {"metric": "n_edges_both", "value": len(shared_adj)},
+        {"metric": "n_edges_seasonal_only", "value": len(S - D)},
+        {"metric": "n_edges_decadal_only", "value": len(D - S)},
         {"metric": "Jaccard_index", "value": round(jaccard, 4)},
+        {"metric": "n_oriented_seasonal", "value": len(OS)},
+        {"metric": "n_oriented_decadal", "value": len(OD)},
+        {"metric": "n_oriented_both_same_direction", "value": len(OS & OD)},
+        {"metric": "Jaccard_oriented", "value": round(len(OS & OD) / len(o_union), 4) if o_union else 0.0},
     ]
     agree_df = pd.DataFrame(agreement_rows)
     agree_df.to_csv(TABLE_DIR / "ce_T03_dag_agreement.csv", index=False)
@@ -1294,8 +1345,8 @@ def step_04():
                  .sort_values("p_value_deca")
                  .head(15))
     print("\nTop cross-scale-stable edges (lowest decadal p):")
-    print(shared_df[["parent", "child", "partial_corr_seas", "p_value_seas",
-                     "partial_corr_deca", "p_value_deca"]].to_string(index=False))
+    print(shared_df[["parent", "child", "link_seas", "partial_corr_seas", "p_value_seas",
+                     "link_deca", "partial_corr_deca", "p_value_deca"]].to_string(index=False))
 
 
     # ----------------------------------------------- HYPOTHESIS EVALUATION
@@ -1304,11 +1355,19 @@ def step_04():
     print("=" * 70)
 
     def edge_present(edges_df, parent, child):
+        """Present = a link compatible with parent -> child ('-->' or unoriented).
+
+        Also returns the link type between the two variables in either direction,
+        so a reversed orientation (child -> parent) is visible in the table.
+        """
         rows = edges_df[(edges_df["parent"] == parent) & (edges_df["child"] == child)]
+        rev = edges_df[(edges_df["parent"] == child) & (edges_df["child"] == parent)]
+        link = (rows.iloc[0]["link"] if not rows.empty
+                else "<-- (reversed)" if not rev.empty else "")
         if rows.empty:
-            return False, np.nan, np.nan
+            return False, np.nan, np.nan, link
         r = rows.iloc[0]
-        return True, float(r["partial_corr"]), float(r["p_value"])
+        return True, float(r["partial_corr"]), float(r["p_value"]), link
 
     hyp_rows = []
     for hyp, expected, parents in [
@@ -1319,8 +1378,8 @@ def step_04():
         ("H3c: EC -> As (expect ABSENT both scales)",  False, ["EC"]),
     ]:
         for parent in parents:
-            seas_ok, seas_r, seas_p = edge_present(edges_seas, parent, TARGET)
-            deca_ok, deca_r, deca_p = edge_present(edges_deca, parent, TARGET)
+            seas_ok, seas_r, seas_p, seas_link = edge_present(edges_seas, parent, TARGET)
+            deca_ok, deca_r, deca_p, deca_link = edge_present(edges_deca, parent, TARGET)
             if expected:
                 verdict = ("CONFIRMED" if (seas_ok and deca_ok)
                            else "PARTIAL" if (seas_ok or deca_ok)
@@ -1332,9 +1391,9 @@ def step_04():
             hyp_rows.append({
                 "hypothesis": hyp,
                 "parent": parent, "child": TARGET,
-                "seasonal_present": seas_ok,
+                "seasonal_present": seas_ok, "seasonal_link": seas_link,
                 "seasonal_partial_r": seas_r, "seasonal_p": seas_p,
-                "decadal_present": deca_ok,
+                "decadal_present": deca_ok, "decadal_link": deca_link,
                 "decadal_partial_r": deca_r, "decadal_p": deca_p,
                 "verdict": verdict,
             })
@@ -1345,7 +1404,7 @@ def step_04():
 
     # ----------------------------------------------- AS DRIVERS RANKED
     print("=" * 70)
-    print(f"All candidate parents of Δ-{TARGET} ranked by significance")
+    print(f"All links into Δ-{TARGET} (oriented '-->' or unoriented 'o-o') ranked by significance")
     print("=" * 70)
     def as_parents(edges_df, label):
         sub = edges_df[edges_df["child"] == TARGET].copy()
@@ -1372,13 +1431,16 @@ def step_04():
                    "anthropogenic": "#27ae60", "buffer": "#f39c12"}
 
     def draw_dag(edges_df, vars_, title, path, highlight_set=None):
-        G = nx.DiGraph()
+        G = nx.DiGraph()      # oriented links ('-->')
+        U = nx.Graph()        # unoriented / conflicting links ('o-o', 'x-x'), drawn once without arrows
         for v in vars_:
-            G.add_node(v)
+            G.add_node(v); U.add_node(v)
         for _, r in edges_df.iterrows():
-            G.add_edge(r["parent"], r["child"],
-                       weight=abs(r["partial_corr"]),
-                       sign=np.sign(r["partial_corr"]))
+            attrs = dict(weight=abs(r["partial_corr"]), sign=np.sign(r["partial_corr"]))
+            if r["link"] == "-->":
+                G.add_edge(r["parent"], r["child"], **attrs)
+            else:
+                U.add_edge(r["parent"], r["child"], **attrs)
 
         # Layout: redox on top, salinity left, anthro right, buffer bottom
         pos = {}
@@ -1400,17 +1462,20 @@ def step_04():
                                node_size=900, alpha=0.85, ax=ax)
         nx.draw_networkx_labels(G, pos, font_size=9, font_weight="bold",
                                 font_color="white", ax=ax)
-        if len(G.edges()):
-            ws = [G[u][v]["weight"] for u, v in G.edges()]
-            widths = [0.5 + 4 * (w / max(ws)) for w in ws]
-            edge_colors = ["#27ae60" if G[u][v]["sign"] > 0 else "#7f8c8d"
-                           for u, v in G.edges()]
+        all_w = [d["weight"] for *_, d in G.edges(data=True)] + [d["weight"] for *_, d in U.edges(data=True)]
+        wmax = max(all_w) if all_w else 1.0
+        for H, directed in [(G, True), (U, False)]:
+            if not len(H.edges()):
+                continue
+            widths = [0.5 + 4 * (H[u][v]["weight"] / wmax) for u, v in H.edges()]
+            edge_colors = ["#27ae60" if H[u][v]["sign"] > 0 else "#7f8c8d"
+                           for u, v in H.edges()]
             if highlight_set is not None:
-                edge_colors = ["#e67e22" if (u, v) in highlight_set else c
-                               for (u, v), c in zip(G.edges(), edge_colors)]
-            nx.draw_networkx_edges(G, pos, width=widths, edge_color=edge_colors,
-                                   arrowsize=14, alpha=0.7, ax=ax,
-                                   connectionstyle="arc3,rad=0.08")
+                edge_colors = ["#e67e22" if ((u, v) in highlight_set or (v, u) in highlight_set) else c
+                               for (u, v), c in zip(H.edges(), edge_colors)]
+            kw = dict(arrowsize=14, connectionstyle="arc3,rad=0.08") if directed else dict(style="dashed")
+            nx.draw_networkx_edges(H, pos, width=widths, edge_color=edge_colors,
+                                   alpha=0.7, ax=ax, **kw)
 
         # Legend (block colours)
         handles = [plt.Line2D([0], [0], marker="o", color="w",
@@ -1419,6 +1484,7 @@ def step_04():
         handles += [
             plt.Line2D([0], [0], color="#27ae60", lw=2, label="positive partial r"),
             plt.Line2D([0], [0], color="#7f8c8d", lw=2, label="negative partial r"),
+            plt.Line2D([0], [0], color="k", lw=1.5, ls="--", label="unoriented (o-o)"),
         ]
         if highlight_set is not None:
             handles.append(plt.Line2D([0], [0], color="#e67e22", lw=2,
@@ -1433,13 +1499,13 @@ def step_04():
 
     print("\nFigure F01: seasonal DAG")
     draw_dag(edges_seas, vars_seas,
-             f"Causal DAG — Tier B seasonal (n={X_seas.shape[0]}, α={ALPHA})",
+             f"Causal graph (PCMCI+) — Tier B seasonal (n={X_seas.shape[0]}, α={ALPHA})",
              FIGURE_DIR / "ce_F01_seasonal_dag.png",
              highlight_set=both)
 
     print("Figure F02: decadal DAG")
     draw_dag(edges_deca, vars_deca,
-             f"Causal DAG — Tier C decadal (n={X_deca.shape[0]}, α={ALPHA})",
+             f"Causal graph (PCMCI+) — Tier C decadal (n={X_deca.shape[0]}, α={ALPHA})",
              FIGURE_DIR / "ce_F02_decadal_dag.png",
              highlight_set=both)
 
@@ -1459,7 +1525,7 @@ def step_04():
     ax.set_xticklabels(vars_seas, rotation=90, fontsize=8)
     ax.set_yticklabels(vars_seas, fontsize=8)
     ax.set_xlabel("child"); ax.set_ylabel("parent")
-    ax.set_title(f"Edge presence by scale  (Jaccard = {jaccard:.2f})",
+    ax.set_title(f"Edge presence by scale  (skeleton Jaccard = {jaccard:.2f})",
                  fontweight="bold")
     handles = [plt.Rectangle((0,0),1,1, color=c, label=l) for c, l in [
         ("#3498db", "Seasonal only"),
@@ -1495,7 +1561,7 @@ def step_04():
         ax.axvline(0, color="black", lw=0.5)
         ax.set_xlabel("partial correlation -> Δ-As")
         ax.set_title(f"{cohort_label}", fontweight="bold")
-    plt.suptitle(f"Δ-As parents at each scale (PCMCI tau=0, α={ALPHA})",
+    plt.suptitle(f"Δ-As neighbours at each scale (PCMCI+ tau=0, α={ALPHA}; o-o = direction not identified)",
                  fontweight="bold")
     plt.tight_layout()
     plt.savefig(FIGURE_DIR / "ce_F04_as_driver_strengths.png")
@@ -1508,7 +1574,7 @@ def step_04():
 
 
 # ----------------------------------------------------------------------------
-# Step 05 [active] — PCMCI robustness: 200-bootstrap, alpha sweep, NOTEARS triangulation
+# Step 05 [withdrawn] — PCMCI robustness: 200-bootstrap, alpha sweep, NOTEARS triangulation
 # source: scripts/05_causal_robustness.py
 # ----------------------------------------------------------------------------
 def step_05():
@@ -1907,7 +1973,7 @@ def step_05():
 
 
 # ----------------------------------------------------------------------------
-# Step 06 [active] — Zone-stratified PCMCI (H1 mechanism portfolio)
+# Step 06 [withdrawn] — Zone-stratified PCMCI (H1 mechanism portfolio)
 # source: scripts/06_zone_stratified_pcmci.py
 # ----------------------------------------------------------------------------
 def step_06():
@@ -2556,7 +2622,7 @@ def step_07():
 
 
 # ----------------------------------------------------------------------------
-# Step 08 [active] — SI-augmented PCMCI (seasonal/decadal)
+# Step 08 [withdrawn] — SI-augmented PCMCI (seasonal/decadal)
 # source: scripts/08_pcmci_with_si.py
 # ----------------------------------------------------------------------------
 def step_08():
@@ -6812,7 +6878,7 @@ def step_17():
 
 
 # ----------------------------------------------------------------------------
-# Step 18 [active] — MAGNET v3 endpoint classifier (headline architecture)
+# Step 18 [withdrawn] — MAGNET v3 endpoint classifier (headline architecture)
 # source: scripts/18_magnet_classifier.py
 # ----------------------------------------------------------------------------
 def step_18():
@@ -8597,7 +8663,7 @@ def step_20():
 
 
 # ----------------------------------------------------------------------------
-# Step 20b [active] — H2 three-way attribution convergence (As-leakage controlled)
+# Step 20b [withdrawn] — H2 three-way attribution convergence (As-leakage controlled)
 # source: scripts/20b_interpretation_no_As.py
 # ----------------------------------------------------------------------------
 def step_20b():
@@ -9185,7 +9251,7 @@ def step_20b():
 
 
 # ----------------------------------------------------------------------------
-# Step 21 [active] — 2030 projection compute (raw probs; reframed to ranks by 21b — required upstream of P1)
+# Step 21 [withdrawn] — 2030 projection compute (raw probs; reframed to ranks by 21b — required upstream of P1)
 # source: scripts/21_projection_2030.py
 # ----------------------------------------------------------------------------
 def step_21():
@@ -9857,7 +9923,7 @@ def step_21():
 
 
 # ----------------------------------------------------------------------------
-# Step 21b [active] — P1 2030 rank-based projection (headline)
+# Step 21b [withdrawn] — P1 2030 rank-based projection (headline)
 # source: scripts/21b_projection_reframed.py
 # ----------------------------------------------------------------------------
 def step_21b():
@@ -10535,7 +10601,7 @@ def step_22():
 
 
 # ----------------------------------------------------------------------------
-# Step 22b [active] — H3 BRGM zero-shot transfer (As-leakage controlled)
+# Step 22b [withdrawn] — H3 BRGM zero-shot transfer (As-leakage controlled)
 # source: scripts/22b_external_transfer_fixed.py
 # ----------------------------------------------------------------------------
 def step_22b():
@@ -10888,7 +10954,7 @@ def step_22b():
 
 
 # ----------------------------------------------------------------------------
-# Step 23 [active] — H3 USGS NWIS zero-shot transfer
+# Step 23 [withdrawn] — H3 USGS NWIS zero-shot transfer
 # source: scripts/23_external_transfer_nwis.py
 # ----------------------------------------------------------------------------
 def step_23():
@@ -11324,7 +11390,7 @@ def step_23():
 
 
 # ----------------------------------------------------------------------------
-# Step 24 [active] — H3 NWIS regime-stratified transfer (Mississippi positive control)
+# Step 24 [withdrawn] — H3 NWIS regime-stratified transfer (Mississippi positive control)
 # source: scripts/24_nwis_regime_stratified.py
 # ----------------------------------------------------------------------------
 def step_24():
@@ -11832,7 +11898,7 @@ def step_24():
 
 
 # ----------------------------------------------------------------------------
-# Step 25 [active] — H3 Bangladesh<->BRGM attribution comparison (PO4 mis-application)
+# Step 25 [withdrawn] — H3 Bangladesh<->BRGM attribution comparison (PO4 mis-application)
 # source: scripts/25_attribution_transfer_brgm.py
 # ----------------------------------------------------------------------------
 def step_25():
@@ -12300,7 +12366,7 @@ def step_25():
 
 
 # ----------------------------------------------------------------------------
-# Step 26 [active] — H3 BRGM regime-stratified transfer (two-continent)
+# Step 26 [withdrawn] — H3 BRGM regime-stratified transfer (two-continent)
 # source: scripts/26_brgm_regime_stratified.py
 # ----------------------------------------------------------------------------
 def step_26():
@@ -12779,7 +12845,7 @@ def step_26():
 
 
 # ----------------------------------------------------------------------------
-# Step 27 [active] — Manuscript figure rebuild (two-continent summary etc.)
+# Step 27 [withdrawn] — Manuscript figure rebuild (two-continent summary etc.)
 # source: scripts/27_paper4_figures_v2.py
 # ----------------------------------------------------------------------------
 def step_27():
@@ -13343,7 +13409,7 @@ def step_27():
 
 
 # ----------------------------------------------------------------------------
-# Step 28 [active] — Figure restyle: DAGs
+# Step 28 [withdrawn] — Figure restyle: DAGs
 # source: scripts/28_paper4_dag_restyle.py
 # ----------------------------------------------------------------------------
 def step_28():
@@ -13633,7 +13699,7 @@ def step_28():
 
 
 # ----------------------------------------------------------------------------
-# Step 29 [active] — Figure restyle: PHREEQC paired-SI lollipop
+# Step 29 [withdrawn] — Figure restyle: PHREEQC paired-SI lollipop
 # source: scripts/29_paper4_phreeqc_lollipop.py
 # ----------------------------------------------------------------------------
 def step_29():
@@ -13803,7 +13869,7 @@ def step_29():
 
 
 # ----------------------------------------------------------------------------
-# Step 30 [active] — Figure restyle: merged Fig 2
+# Step 30 [withdrawn] — Figure restyle: merged Fig 2
 # source: scripts/30_paper4_merged_fig2.py
 # ----------------------------------------------------------------------------
 def step_30():
@@ -14048,7 +14114,7 @@ def step_30():
 
 
 # ----------------------------------------------------------------------------
-# Step 31 [active] — Figure restyle: two-continent summary
+# Step 31 [withdrawn] — Figure restyle: two-continent summary
 # source: scripts/31_paper4_two_continent_restyle.py
 # ----------------------------------------------------------------------------
 def step_31():
@@ -14453,7 +14519,7 @@ def step_32():
 
 
 # ----------------------------------------------------------------------------
-# Step 33 [active] — Figure restyle: attribution heatmap (noAs)
+# Step 33 [withdrawn] — Figure restyle: attribution heatmap (noAs)
 # source: scripts/33_paper4_attribution_heatmap_restyle.py
 # ----------------------------------------------------------------------------
 def step_33():
@@ -14608,7 +14674,7 @@ def step_33():
 
 
 # ----------------------------------------------------------------------------
-# Step 34 [active] — Build SI edge-list table
+# Step 34 [withdrawn] — Build SI edge-list table
 # source: scripts/34_paper4_si_edgelist_table.py
 # ----------------------------------------------------------------------------
 def step_34():
@@ -14715,6 +14781,1872 @@ def step_34():
         main()
 
 
+# ----------------------------------------------------------------------------
+# Step 35 [active] — Comparability audit: cohort flow, sampling calendar, CBE, season-matched paired change, arsenic intervals
+# source: scripts/35_comparability_audit.py
+# ----------------------------------------------------------------------------
+def step_35():
+    """
+    Paper 4 / Step 35: decadal comparability audit (Sci Rep resubmission, Dec 2026).
+
+    Answers Reviewer 1 comments 1-3 and Reviewer 3 sections 3.1 and 4.1. The
+    analysis is rebuilt from the sample-level harmonised tables, so every
+    2012-13 and 2020-21 sample keeps its season and date. (Paper 3 averaged
+    wet and dry replicates within each epoch, so the published "2021-dry" values
+    are really wet+dry means. That was verified 2026-12-15: 95% of wells match
+    the mean and 0% match the dry value alone.)
+
+    Scenarios for the decadal change (new minus old, paired by well and depth bin):
+      S0  as published   mean(2012-13 all) vs mean(2020 wet + 2021 dry)
+      S1  dry endpoint   mean(2012-13 all) vs 2021 dry only
+      S2  wet-matched    2012-13 wet       vs 2020 wet
+      S3  dry-matched    2012-13 dry       vs 2021 dry
+      S4  strict         S1 restricted to depth-matched (|dDepth| <= 5 m) pairs
+                         whose samples all pass |CBE| <= 10 % in both epochs
+
+    Arsenic in 2012-13 is a field-kit range (As_raw: "0-5", "5-10", ...), not a
+    continuous value. Arsenic change is therefore classified by interval
+    (up / down / indeterminate) and by WHO-10 / BD-50 class transition, and is
+    never treated as a numeric difference.
+
+    Depth strata (aquifer units after the UNDP/BWDB three-aquifer scheme):
+      upper < 50 m, main 50-150 m, deep > 150 m; shallow/deep split at 150 m.
+
+    Outputs (output/tables/):
+      ca_T01_cohort_flow.csv           record counts from raw to each scenario
+      ca_T02_sampling_calendar.csv     baseline / endpoint sampling months by season
+      ca_T03_cbe_by_epoch.csv          charge-balance distribution by epoch x season
+      ca_T04_value_resolution.csv      reporting resolution per analyte per epoch
+      ca_T05_paired_change.csv         median change, cluster-bootstrap CI, Wilcoxon,
+                                       rank-biserial r, BH-FDR; by scenario x stratum
+      ca_T06_zone_heterogeneity.csv    Kruskal-Wallis across zones and depth strata
+      ca_T07_arsenic_interval.csv      interval-based arsenic change and class moves
+      ca_summary.md                    plain-text digest
+    """
+    import re
+    import sys
+    from pathlib import Path
+
+    import numpy as np
+    import pandas as pd
+    from scipy import stats
+
+
+    RNG = np.random.default_rng(RANDOM_SEED)
+    N_BOOT = 2000
+    DEPTH_TOL_M = 5.0
+    CBE_MAX = 10.0
+    ANALYTES = ["Cl", "HCO3", "PO4", "SO4", "Na", "Ca", "Mg", "K", "NO3",
+                "EC", "TDS", "Fe", "Mn", "pH", "Eh"]
+    KIT_NONDETECT_HI = 5.0  # "0" on the kit read as the 0-5 bin (lowest kit step)
+
+    # ---------------------------------------------------------------- load
+    old = pd.read_csv(PAPER3_TABLES / "old_harmonized.csv", low_memory=False)
+    new = pd.read_csv(PAPER3_TABLES / "new_harmonized.csv", low_memory=False)
+    raw_old = pd.read_csv(PAPER3_DATA / "water_quality_2012_2013.csv", low_memory=False)
+    raw_old = raw_old[raw_old["Well_Type"] != "Surface Water"].reset_index(drop=True)
+    mw = pd.read_csv(PAPER3_TABLES / "matched_wells_zoned.csv", low_memory=False)
+
+    n_raw_old_all = len(pd.read_csv(PAPER3_DATA / "water_quality_2012_2013.csv",
+                                    usecols=[0]))
+    assert len(raw_old) == len(old)
+    assert (raw_old["Sample ID"].astype(str).values == old["Sample_ID"].astype(str).values).all(), \
+        "raw and harmonised 2012-13 rows are not aligned"
+
+
+    def parse_kit(s):
+        """Field-kit arsenic string -> (lo, hi) in ug/L, or (nan, nan)."""
+        if pd.isna(s):
+            return (np.nan, np.nan)
+        s = str(s).strip()
+        if s in {"-", "", "nan"}:
+            return (np.nan, np.nan)
+        if s == "4550":
+            s = "45-50"
+        if s == "05":
+            s = "0-5"
+        m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)", s)
+        if m:
+            return (float(m.group(1)), float(m.group(2)))
+        try:
+            v = float(s)
+        except ValueError:
+            return (np.nan, np.nan)
+        if v == 0:
+            return (0.0, KIT_NONDETECT_HI)
+        return (v, v)
+
+
+    kit = raw_old["As_raw (µg/l)"].map(parse_kit)
+    old["As_lo"] = [k[0] for k in kit]
+    old["As_hi"] = [k[1] for k in kit]
+    old["As_is_range"] = raw_old["As_raw (µg/l)"].astype(str).str.contains(r"\d-\d").values
+
+    old["Epoch"] = "2012-13"
+    new["Epoch"] = np.where(new["Season"] == "Wet", "2020 wet", "2021 dry")
+    for d in (old, new):
+        _ds = d["Date"].astype(str).str.strip()
+        d["Date_parsed"] = pd.to_datetime(_ds, format="%d.%m.%Y", errors="coerce").fillna(
+            pd.to_datetime(_ds, format="%d.%m.%y", errors="coerce")).fillna(
+            pd.to_datetime(_ds, dayfirst=True, errors="coerce"))
+        d["pair_key"] = d["ID_norm"].astype(str) + "_" + d["Depth_bin"].astype(str)
+        d["CBE_ok"] = d["CBE"].abs() <= CBE_MAX
+
+    # Tier C universe = Paper 3 matched pair keys that actually hold data
+    mw_data = mw.dropna(subset=["Cl", "As"], how="all")
+    tierC_keys = set(mw_data["pair_key"])
+    zone_of = mw.dropna(subset=["Zone"]).drop_duplicates("ID_norm").set_index("ID_norm")["Zone"]
+
+    o = old[old["pair_key"].isin(tierC_keys)].copy()
+    n_ = new[new["pair_key"].isin(tierC_keys)].copy()
+
+
+    # ---------------------------------------------------------------- cell builder
+    def cell(df, mask, label):
+        """Aggregate samples to one value per pair_key for a given epoch-season."""
+        sub = df[mask]
+        agg = sub.groupby("pair_key").agg(
+            **{a: (a, "mean") for a in ANALYTES},
+            Depth=("Depth", "mean"),
+            CBE_all_ok=("CBE_ok", "all"),
+            CBE_any_known=("CBE", lambda x: x.notna().any()),
+            n_samples=("CBE", "size"),
+        )
+        if "As_lo" in sub:
+            # an interval for a mean of replicates: hull of the replicate intervals
+            agg["As_lo"] = sub.groupby("pair_key")["As_lo"].min()
+            agg["As_hi"] = sub.groupby("pair_key")["As_hi"].max()
+        else:
+            agg["As"] = sub.groupby("pair_key")["As"].mean()
+        agg.columns = [f"{c}|{label}" for c in agg.columns]
+        return agg
+
+
+    cells = {
+        "old_all": cell(o, o["Epoch"] == "2012-13", "old_all"),
+        "old_wet": cell(o, o["Season"] == "Wet", "old_wet"),
+        "old_dry": cell(o, o["Season"] == "Dry", "old_dry"),
+        "new_all": cell(n_, n_["Epoch"].notna(), "new_all"),
+        "new_wet": cell(n_, n_["Epoch"] == "2020 wet", "new_wet"),
+        "new_dry": cell(n_, n_["Epoch"] == "2021 dry", "new_dry"),
+    }
+
+    SCEN = {
+        "S0_as_published": ("old_all", "new_all"),
+        "S1_dry_endpoint": ("old_all", "new_dry"),
+        "S2_wet_matched": ("old_wet", "new_wet"),
+        "S3_dry_matched": ("old_dry", "new_dry"),
+        "S4_strict": ("old_all", "new_dry"),
+    }
+
+
+    def scenario_frame(name):
+        a, b = SCEN[name]
+        f = cells[a].join(cells[b], how="inner")
+        f["ID_norm"] = f.index.str.rsplit("_", n=1).str[0]
+        f["Zone"] = f["ID_norm"].map(zone_of)
+        f["Depth"] = f[[f"Depth|{a}", f"Depth|{b}"]].mean(axis=1)
+        f["dDepth"] = (f[f"Depth|{b}"] - f[f"Depth|{a}"]).abs()
+        f["depth_matched"] = f["dDepth"] <= DEPTH_TOL_M
+        f["cbe_pass"] = (f[f"CBE_all_ok|{a}"] & f[f"CBE_all_ok|{b}"]
+                         & f[f"CBE_any_known|{a}"] & f[f"CBE_any_known|{b}"])
+        if name == "S4_strict":
+            f = f[f["depth_matched"] & f["cbe_pass"]]
+        f["aquifer"] = pd.cut(f["Depth"], [0, 50, 150, 1000],
+                              labels=["upper <50 m", "main 50-150 m", "deep >150 m"])
+        f["shallow_deep"] = np.where(f["Depth"] > 150, "deep >150 m", "shallow <=150 m")
+        f.attrs["a"], f.attrs["b"] = a, b
+        return f
+
+
+    frames = {s: scenario_frame(s) for s in SCEN}
+
+    # ---------------------------------------------------------------- T01 flow
+    s1 = frames["S1_dry_endpoint"]
+    flow = [
+        ("2012-13 records in raw file (incl. surface water)", n_raw_old_all, np.nan),
+        ("2012-13 groundwater records", len(old), old["ID_norm"].nunique()),
+        ("2020-21 groundwater records", len(new), new["ID_norm"].nunique()),
+        ("Paper 3 matched IDs (ID_norm in both epochs)", np.nan, mw["ID_norm"].nunique()),
+        ("Paper 3 grid rows (IDs x 3 depth bins, mostly empty)", len(mw) // 2, np.nan),
+        ("Pair keys (well x depth bin) holding data", len(tierC_keys),
+         len({k.rsplit('_', 1)[0] for k in tierC_keys})),
+    ]
+    for s, f in frames.items():
+        flow.append((f"{s}: paired units", len(f), f["ID_norm"].nunique()))
+    flow += [
+        ("S1: depth known in both epochs", int(s1["dDepth"].notna().sum()), np.nan),
+        (f"S1: depth-matched (|dDepth| <= {DEPTH_TOL_M:g} m)", int(s1["depth_matched"].sum()), np.nan),
+        ("S1: CBE pass in both epochs", int(s1["cbe_pass"].sum()), np.nan),
+        ("S1: depth-matched AND CBE pass (= S4)", int((s1["depth_matched"] & s1["cbe_pass"]).sum()), np.nan),
+    ]
+    T01 = pd.DataFrame(flow, columns=["step", "units_or_records", "wells"])
+    T01.to_csv(TABLE_DIR / "ca_T01_cohort_flow.csv", index=False)
+
+    # ---------------------------------------------------------------- T02 calendar
+    cal = pd.concat([o.assign(src="2012-13 baseline"), n_.assign(src="2020-21 endpoint")])
+    cal["month"] = cal["Date_parsed"].dt.to_period("M").astype(str)
+    T02 = (cal.groupby(["src", "Season", "month"]).size().rename("n_samples").reset_index())
+    T02.to_csv(TABLE_DIR / "ca_T02_sampling_calendar.csv", index=False)
+
+    # ---------------------------------------------------------------- T03 CBE
+    rows = []
+    for lab, d in [("2012-13 all GW", old), ("2012-13 Tier C", o),
+                   ("2020-21 all GW", new), ("2020-21 Tier C", n_)]:
+        for season, g in d.groupby("Season"):
+            c = g["CBE"].abs()
+            rows.append(dict(set=lab, season=season, n=len(g), n_cbe=int(c.notna().sum()),
+                             median_abs_cbe=c.median(), q75_abs_cbe=c.quantile(.75),
+                             share_gt10=(c > 10).sum() / max(c.notna().sum(), 1),
+                             share_gt20=(c > 20).sum() / max(c.notna().sum(), 1),
+                             median_signed_cbe=g["CBE"].median()))
+    T03 = pd.DataFrame(rows)
+    T03.to_csv(TABLE_DIR / "ca_T03_cbe_by_epoch.csv", index=False)
+
+    # ---------------------------------------------------------------- T04 resolution
+    def decimals(v):
+        s = v.dropna().map(lambda x: f"{x:.6f}".rstrip("0").split(".")[1] if "." in f"{x:.6f}".rstrip("0") else "")
+        return s.str.len().median() if len(s) else np.nan
+
+
+    rows = []
+    for lab, d in [("2012-13", o), ("2020 wet", n_[n_["Epoch"] == "2020 wet"]),
+                   ("2021 dry", n_[n_["Epoch"] == "2021 dry"])]:
+        for a in ["As"] + ANALYTES:
+            v = d[a].dropna()
+            rows.append(dict(epoch=lab, analyte=a, n=len(v), n_unique=v.nunique(),
+                             median_decimals=decimals(v), min_positive=v[v > 0].min() if (v > 0).any() else np.nan))
+    T04 = pd.DataFrame(rows)
+    T04.loc[(T04.epoch == "2012-13") & (T04.analyte == "As"), "note"] = (
+        f"field-kit ranges: {int(o['As_is_range'].sum())} of {int(o['As_lo'].notna().sum())} "
+        "samples recorded as an interval; '0' read as 0-5")
+    T04.to_csv(TABLE_DIR / "ca_T04_value_resolution.csv", index=False)
+
+
+    # ---------------------------------------------------------------- T05 paired change
+    def cluster_boot_median(d, clusters):
+        """Median of d with a well-clustered bootstrap 95% CI."""
+        df = pd.DataFrame({"d": d.values, "c": clusters.values})
+        groups = [g["d"].values for _, g in df.groupby("c")]
+        k = len(groups)
+        meds = np.empty(N_BOOT)
+        for i in range(N_BOOT):
+            pick = RNG.integers(0, k, k)
+            meds[i] = np.median(np.concatenate([groups[j] for j in pick]))
+        return np.percentile(meds, [2.5, 97.5])
+
+
+    def paired_stats(f, a_lab, b_lab, analyte):
+        x, y = f[f"{analyte}|{a_lab}"], f[f"{analyte}|{b_lab}"]
+        ok = x.notna() & y.notna()
+        x, y = x[ok], y[ok]
+        n = len(x)
+        if n < 8:
+            return dict(n=n)
+        d = y - x
+        lo, hi = cluster_boot_median(d, f.loc[ok, "ID_norm"])
+        nz = d[d != 0]
+        if len(nz) >= 5:
+            w = stats.wilcoxon(nz)
+            r_pos = stats.rankdata(nz.abs())
+            rbc = (r_pos[nz > 0].sum() - r_pos[nz < 0].sum()) / r_pos.sum()
+            p = w.pvalue
+        else:
+            rbc, p = np.nan, np.nan
+        base = x.median()
+        return dict(n=n, n_wells=f.loc[ok, "ID_norm"].nunique(), median_baseline=base,
+                    median_endpoint=y.median(), median_delta=d.median(), ci_lo=lo, ci_hi=hi,
+                    rel_change_pct=100 * d.median() / base if base else np.nan,
+                    share_up=(d > 0).mean(), rank_biserial_r=rbc, p_wilcoxon=p)
+
+
+    def bh(p):
+        p = np.asarray(p, float)
+        out = np.full_like(p, np.nan)
+        m = ~np.isnan(p)
+        if m.sum():
+            ps = p[m]
+            order = np.argsort(ps)
+            ranked = ps[order] * m.sum() / (np.arange(m.sum()) + 1)
+            ranked = np.minimum.accumulate(ranked[::-1])[::-1].clip(max=1)
+            tmp = np.empty_like(ps)
+            tmp[order] = ranked
+            out[m] = tmp
+        return out
+
+
+    rows = []
+    for s, f in frames.items():
+        a, b = f.attrs["a"], f.attrs["b"]
+        strata = [("all", "all", f)]
+        strata += [("zone", z, g) for z, g in f.groupby("Zone")]
+        strata += [("shallow_deep", z, g) for z, g in f.groupby("shallow_deep")]
+        strata += [("aquifer", str(z), g) for z, g in f.groupby("aquifer", observed=True)]
+        for st, lev, g in strata:
+            block = []
+            for an in ANALYTES:
+                r = paired_stats(g, a, b, an)
+                r.update(scenario=s, stratum=st, level=lev, analyte=an)
+                block.append(r)
+            q = bh([r.get("p_wilcoxon", np.nan) for r in block])
+            for r, qq in zip(block, q):
+                r["q_bh"] = qq   # FDR family = 15 analytes within scenario x stratum level
+            rows += block
+    T05 = pd.DataFrame(rows)
+    lead = ["scenario", "stratum", "level", "analyte"]
+    T05 = T05[lead + [c for c in T05.columns if c not in lead]]
+    T05.to_csv(TABLE_DIR / "ca_T05_paired_change.csv", index=False)
+
+    # ---------------------------------------------------------------- T06 heterogeneity
+    rows = []
+    for s, f in frames.items():
+        a, b = f.attrs["a"], f.attrs["b"]
+        for an in ANALYTES:
+            d = (f[f"{an}|{b}"] - f[f"{an}|{a}"])
+            for by in ["Zone", "shallow_deep", "aquifer"]:
+                groups = [g.dropna().values for _, g in d.groupby(f[by], observed=True) if g.notna().sum() >= 5]
+                if len(groups) >= 2:
+                    h, p = stats.kruskal(*groups)
+                    rows.append(dict(scenario=s, analyte=an, grouping=by, k=len(groups),
+                                     n=sum(len(g) for g in groups), H=h, p=p))
+    T06 = pd.DataFrame(rows)
+    T06["q_bh"] = np.nan
+    for (s, by), idx in T06.groupby(["scenario", "grouping"]).groups.items():
+        T06.loc[idx, "q_bh"] = bh(T06.loc[idx, "p"].values)
+    T06.to_csv(TABLE_DIR / "ca_T06_zone_heterogeneity.csv", index=False)
+
+    # ---------------------------------------------------------------- T07 arsenic
+    rows = []
+    for s, f in frames.items():
+        a, b = f.attrs["a"], f.attrs["b"]
+        lo, hi = f.get(f"As_lo|{a}"), f.get(f"As_hi|{a}")
+        y = f.get(f"As|{b}")
+        if lo is None or y is None:
+            continue
+        ok = lo.notna() & y.notna()
+        for lev, g in [("all", ok)] + [(z, ok & (f["Zone"] == z)) for z in f["Zone"].dropna().unique()] \
+                + [(z, ok & (f["shallow_deep"] == z)) for z in f["shallow_deep"].unique()]:
+            L, H, Y = lo[g], hi[g], y[g]
+            up, down = (Y > H).sum(), (Y < L).sum()
+            ind = len(Y) - up - down
+            p_sign = stats.binomtest(int(up), int(up + down)).pvalue if up + down else np.nan
+            row = dict(scenario=s, level=lev, n=len(Y), up=int(up), down=int(down),
+                       indeterminate=int(ind), p_sign_test=p_sign)
+            for thr, lab in [(10, "WHO10"), (50, "BD50")]:
+                # old class is determinate only when the interval lies on one side of thr
+                old_above = L >= thr
+                old_below = H < thr       # strictly below the threshold for the whole interval
+                new_above = Y >= thr
+                row[f"{lab}_old_above"] = int(old_above.sum())
+                row[f"{lab}_old_below"] = int(old_below.sum())
+                row[f"{lab}_old_straddle"] = int((~old_above & ~old_below).sum())
+                row[f"{lab}_below_to_above"] = int((old_below & new_above).sum())
+                row[f"{lab}_above_to_below"] = int((old_above & ~new_above).sum())
+            rows.append(row)
+    T07 = pd.DataFrame(rows)
+    T07.to_csv(TABLE_DIR / "ca_T07_arsenic_interval.csv", index=False)
+
+    # ---------------------------------------------------------------- summary
+    head = T05[(T05.stratum == "all") & T05.analyte.isin(["Cl", "HCO3", "PO4", "SO4", "Na", "TDS", "EC"])]
+    lines = ["# Decadal comparability audit (script 35)\n",
+             "## Cohort flow\n", T01.to_markdown(index=False), "",
+             "## Charge balance by epoch\n", T03.round(3).to_markdown(index=False), "",
+             "## Headline analytes across scenarios (all wells)\n",
+             head[["scenario", "analyte", "n", "median_baseline", "median_delta", "ci_lo", "ci_hi",
+                   "rank_biserial_r", "p_wilcoxon", "q_bh"]].round(4).to_markdown(index=False), "",
+             "## Arsenic (interval-based)\n", T07[T07.level == "all"].to_markdown(index=False), ""]
+    (TABLE_DIR / "ca_summary.md").write_text("\n".join(lines))
+    print("\n".join(lines))
+
+
+# ----------------------------------------------------------------------------
+# Step 36 [active] — PCMCI+ (tau=0) primary spec + 8-spec grid, block bootstrap, permutation null, zone/depth heterogeneity
+# source: scripts/36_pcmciplus_zone_robust.py
+# ----------------------------------------------------------------------------
+def step_36():
+    """
+    Paper 4 / Step 36: PCMCI+ re-analysis of the zone portfolio (Sci Rep
+    resubmission, Dec 2026). Replaces scripts 05, 06 and 08 for the paper.
+
+    Why this script exists
+      * run_pcmci(tau_max=0), used by 05/06/08/25, has no lagged parents to
+        condition on, so every contemporaneous link was tested unconditionally
+        (finding of 2026-09-25, see 04_causal_discovery.py). PCMCI+ runs the
+        contemporaneous PC-stable phase with conditioning.
+      * Tier C "2021 dry" in tier_C_decadal_wide was really the wet+dry mean
+        (script 35). Tier C is rebuilt here with the 2021-dry samples only.
+      * Reviewer requests: rank-based (robust) CI test next to ParCorr, runs
+        without the derived EC/TDS, a spatial block bootstrap, a permutation
+        null for stability, FDR control, depth (shallow/deep) strata, and a
+        direct test of between-zone differences.
+
+    What is reported
+      Links are adjacencies between dAs and another delta variable after
+      conditioning: "conditional associations". No sink constraint is put on As.
+      Orientation is reported as PCMCI+ returns it ('-->', '<--', 'o-o',
+      'x-x'), with orientation not identifiable from two-epoch differences
+      treated as the default reading.
+
+      The saturation-index (SI-augmented) run of script 08 is not repeated: SIs
+      are deterministic functions of variables already in the graph (R1 #4,
+      R3 3.2).
+
+    Outputs (output/tables/)
+      pp_T01_point_estimates.csv     every spec: As adjacency, link, partial r, p, BH q
+      pp_T02_bootstrap.csv           adjacency frequency: iid and spatial-block, plus
+                                     permutation-null threshold, per stratum
+      pp_T03_zone_heterogeneity.csv  As-X partial Spearman r per zone, Cochran Q
+      pp_T04_strata_sizes.csv        n, wells, spatial blocks per stratum
+      data/processed/tier_C_decadal_wide_v2.parquet   true 2021-dry Tier C
+    """
+    import sys
+    import time
+    import warnings
+    from pathlib import Path
+
+    import numpy as np
+    import pandas as pd
+    from scipy import stats
+    from tigramite import data_processing as pp
+    from tigramite.independence_tests.parcorr import ParCorr
+    from tigramite.pcmci import PCMCI
+
+    warnings.filterwarnings("ignore")
+
+    RAW = RAW_BANGLADESH
+    QUICK = "--quick" in sys.argv
+    N_BOOT = 20 if QUICK else 200
+    N_NULL = 10 if QUICK else 100
+    MAX_COND = 4
+    BLOCK_DEG = 0.25
+    MIN_N = 30
+    PRIMARY = dict(varset="reduced", test="rank", alpha=0.01)
+
+    FULL = ["As", "Fe", "Mn", "PO4", "pH", "Eh", "Cl", "Na", "EC", "TDS",
+            "HCO3", "SO4", "NO3", "Ca", "Mg", "K"]
+    REDUCED = [v for v in FULL if v not in ("EC", "TDS")]
+    VARSETS = {"full": FULL, "reduced": REDUCED}
+    HET_VARS = ["Fe", "PO4", "Eh", "pH", "HCO3", "Cl", "Na", "Mn", "SO4"]
+
+
+    # ---------------------------------------------------------------- data
+    def tier_c_true_dry():
+        mw = pd.read_csv(RAW / "matched_wells_zoned.csv", low_memory=False)
+        new = pd.read_csv(RAW / "new_harmonized.csv", low_memory=False)
+        old = mw[(mw["Period"] == "2012-2013")].dropna(subset=["Cl", "As"], how="all")
+        old = old.set_index("pair_key")
+        new["pair_key"] = new["ID_norm"].astype(str) + "_" + new["Depth_bin"].astype(str)
+        dry = (new[new["Season"] == "Dry"].groupby("pair_key")[FULL + ["Depth"]].mean())
+        keys = old.index.intersection(dry.index)
+        w = old.loc[keys, ["ID_norm", "District", "Latitude", "Longitude", "Zone", "Depth"]].copy()
+        w = w.rename(columns={"Depth": "Depth_2012"})
+        w["Depth"] = dry.loc[keys, "Depth"]
+        for v in FULL:
+            w[f"{v}_2012"] = old.loc[keys, v]
+            w[f"{v}_2021dry"] = dry.loc[keys, v]
+            w[f"d{v}"] = w[f"{v}_2021dry"] - w[f"{v}_2012"]
+        w = w.reset_index()
+        w.to_parquet(PROCESSED_DIR / "tier_C_decadal_wide_v2.parquet", index=False)
+        return w
+
+
+    def tier_b():
+        b = pd.read_parquet(PROCESSED_DIR / "tier_B_seasonal_wide.parquet")
+        for v in FULL:
+            b[f"d{v}"] = b[f"d{v}_dry_minus_wet"]
+        return b
+
+
+    C = tier_c_true_dry()
+    B = tier_b()
+    for w in (B, C):
+        w["block"] = (np.floor(w["Latitude"] / BLOCK_DEG).astype("Int64").astype(str) + "_"
+                      + np.floor(w["Longitude"] / BLOCK_DEG).astype("Int64").astype(str))
+        w["shallow_deep"] = np.where(w["Depth"] > 150, "deep >150 m", "shallow <=150 m")
+
+    STRATA = []
+    for cohort, w in [("TierB_seasonal", B), ("TierC_decadal", C)]:
+        STRATA.append((cohort, "pooled", "all", w))
+        for z, g in w.groupby("Zone"):
+            STRATA.append((cohort, "zone", z, g))
+        for z, g in w.groupby("shallow_deep"):
+            STRATA.append((cohort, "depth", z, g))
+
+
+    def matrix(w, varset):
+        cols = [f"d{v}" for v in VARSETS[varset]]
+        sub = w[cols + ["block"]].dropna()
+        return sub[cols].to_numpy(float), sub["block"].to_numpy()
+
+
+    def rank_normal(X):
+        """Column-wise normal scores: ParCorr on these is a rank (Gaussian-copula) test."""
+        r = np.apply_along_axis(stats.rankdata, 0, X)
+        return stats.norm.ppf((r - 0.5) / X.shape[0])
+
+
+    # ---------------------------------------------------------------- PCMCI+
+    def pcmciplus(X, names, alpha, test):
+        Xu = rank_normal(X) if test == "rank" else X
+        df = pp.DataFrame(Xu, var_names=names)
+        pc = PCMCI(dataframe=df, cond_ind_test=ParCorr(significance="analytic"), verbosity=0)
+        res = pc.run_pcmciplus(tau_min=0, tau_max=0, pc_alpha=alpha, max_conds_dim=MAX_COND)
+        return res["graph"][:, :, 0], res["val_matrix"][:, :, 0], res["p_matrix"][:, :, 0]
+
+
+    def as_adjacent(X, names, alpha, test):
+        g, _, _ = pcmciplus(X, names, alpha, test)
+        t = names.index("As")
+        return {names[i] for i in range(len(names)) if i != t and g[i, t] != ""}
+
+
+    def bh(p):
+        p = np.asarray(p, float)
+        order = np.argsort(p)
+        ranked = p[order] * len(p) / (np.arange(len(p)) + 1)
+        ranked = np.minimum.accumulate(ranked[::-1])[::-1].clip(max=1)
+        out = np.empty_like(p)
+        out[order] = ranked
+        return out
+
+
+    # ---------------------------------------------------------------- T04 sizes
+    sizes = []
+    for cohort, kind, level, w in STRATA:
+        X, blocks = matrix(w, "reduced")
+        sizes.append(dict(cohort=cohort, stratum=kind, level=level, n=len(X),
+                          wells=w["ID_norm"].nunique() if "ID_norm" in w else np.nan,
+                          blocks=len(set(blocks)), districts=w["District"].nunique()))
+    pd.DataFrame(sizes).to_csv(TABLE_DIR / "pp_T04_strata_sizes.csv", index=False)
+
+    # ---------------------------------------------------------------- T01 points
+    t0 = time.time()
+    rows = []
+    for cohort, kind, level, w in STRATA:
+        for vs, names in VARSETS.items():
+            X, _ = matrix(w, vs)
+            if len(X) < MIN_N:
+                continue
+            for test in ("linear", "rank"):
+                for alpha in (0.05, 0.01):
+                    g, val, p = pcmciplus(X, names, alpha, test)
+                    t = names.index("As")
+                    cand = [i for i in range(len(names)) if i != t]
+                    q = bh([p[i, t] for i in cand])
+                    for i, qq in zip(cand, q):
+                        rows.append(dict(cohort=cohort, stratum=kind, level=level, n=len(X),
+                                         varset=vs, test=test, alpha=alpha, variable=names[i],
+                                         adjacent=g[i, t] != "", link=g[i, t] or "",
+                                         partial_r=val[i, t], p=p[i, t], q_bh=qq,
+                                         adjacent_and_q05=(g[i, t] != "") and qq < 0.05))
+    T01 = pd.DataFrame(rows)
+    T01.to_csv(TABLE_DIR / "pp_T01_point_estimates.csv", index=False)
+    print(f"T01 done in {time.time() - t0:.0f}s, {len(T01)} rows", flush=True)
+
+    # ---------------------------------------------------------------- T02 bootstrap
+    rng = np.random.default_rng(RANDOM_SEED)
+    names = VARSETS[PRIMARY["varset"]]
+    others = [v for v in names if v != "As"]
+    rows = []
+    for cohort, kind, level, w in STRATA:
+        X, blocks = matrix(w, PRIMARY["varset"])
+        n = len(X)
+        if n < MIN_N:
+            continue
+        ub = np.unique(blocks)
+        idx_by_block = {b: np.flatnonzero(blocks == b) for b in ub}
+        freq = {"iid": dict.fromkeys(others, 0), "block": dict.fromkeys(others, 0)}
+        ok = {"iid": 0, "block": 0}
+        for _ in range(N_BOOT):
+            for mode in ("iid", "block"):
+                if mode == "iid":
+                    idx = rng.integers(0, n, n)
+                else:
+                    pick = rng.choice(ub, size=len(ub), replace=True)
+                    idx = np.concatenate([idx_by_block[b] for b in pick])
+                if len(idx) < MIN_N:
+                    continue
+                try:
+                    adj = as_adjacent(X[idx], names, PRIMARY["alpha"], PRIMARY["test"])
+                except Exception:
+                    continue
+                ok[mode] += 1
+                for v in adj:
+                    freq[mode][v] += 1
+        # permutation null: shuffle dAs, bootstrap, record max frequency over variables
+        null_max = []
+        t = names.index("As")
+        for _ in range(N_NULL):
+            Xp = X.copy()
+            Xp[:, t] = rng.permutation(Xp[:, t])
+            idx = rng.integers(0, n, n)
+            try:
+                null_max.append(len(as_adjacent(Xp[idx], names, PRIMARY["alpha"], PRIMARY["test"])))
+            except Exception:
+                pass
+        null_rate = np.mean(null_max) / len(others) if null_max else np.nan
+        for v in others:
+            rows.append(dict(cohort=cohort, stratum=kind, level=level, n=n, blocks=len(ub),
+                             variable=v,
+                             freq_iid=freq["iid"][v] / max(ok["iid"], 1),
+                             freq_block=freq["block"][v] / max(ok["block"], 1),
+                             null_adjacency_rate=null_rate,
+                             n_boot_iid=ok["iid"], n_boot_block=ok["block"]))
+        print(f"  boot {cohort} {kind} {level}: n={n}, blocks={len(ub)}, "
+              f"{time.time() - t0:.0f}s", flush=True)
+    T02 = pd.DataFrame(rows)
+    T02.to_csv(TABLE_DIR / "pp_T02_bootstrap.csv", index=False)
+
+
+    # ---------------------------------------------------------------- T03 heterogeneity
+    def partial_spearman(df, x, y, z):
+        R = df[[x, y] + z].rank().to_numpy(float)
+        if z:
+            Z = np.column_stack([np.ones(len(R)), R[:, 2:]])
+            rx = R[:, 0] - Z @ np.linalg.lstsq(Z, R[:, 0], rcond=None)[0]
+            ry = R[:, 1] - Z @ np.linalg.lstsq(Z, R[:, 1], rcond=None)[0]
+        else:
+            rx, ry = R[:, 0], R[:, 1]
+        return np.corrcoef(rx, ry)[0, 1]
+
+
+    rows = []
+    prim = T01[(T01.varset == PRIMARY["varset"]) & (T01.test == PRIMARY["test"])
+               & (T01.alpha == PRIMARY["alpha"]) & (T01.stratum == "pooled")]
+    for cohort, w in [("TierB_seasonal", B), ("TierC_decadal", C)]:
+        pooled_set = prim[(prim.cohort == cohort) & prim.adjacent].variable.tolist()
+        for x in HET_VARS:
+            z = [f"d{v}" for v in pooled_set if v != x]
+            zs, rs, ns = [], [], []
+            for zone, g in w.groupby("Zone"):
+                d = g[[f"dAs", f"d{x}"] + z].dropna()
+                if len(d) < MIN_N:
+                    continue
+                r = partial_spearman(d, "dAs", f"d{x}", z)
+                k = len(z)
+                se = 1 / np.sqrt(len(d) - k - 3)
+                rows.append(dict(cohort=cohort, variable=x, zone=zone, n=len(d),
+                                 conditioning=";".join(v for v in pooled_set if v != x),
+                                 partial_spearman=r,
+                                 ci_lo=np.tanh(np.arctanh(r) - 1.96 * se),
+                                 ci_hi=np.tanh(np.arctanh(r) + 1.96 * se)))
+                zs.append(np.arctanh(r)); rs.append(r); ns.append(1 / se ** 2)
+            if len(zs) >= 2:
+                zs, wts = np.array(zs), np.array(ns)
+                zbar = (wts * zs).sum() / wts.sum()
+                Q = (wts * (zs - zbar) ** 2).sum()
+                rows.append(dict(cohort=cohort, variable=x, zone="HETEROGENEITY",
+                                 n=int(sum(ns)), cochran_Q=Q, df=len(zs) - 1,
+                                 p_heterogeneity=stats.chi2.sf(Q, len(zs) - 1)))
+    T03 = pd.DataFrame(rows)
+    het = T03.zone == "HETEROGENEITY"
+    for c in T03.cohort.unique():
+        m = het & (T03.cohort == c)
+        T03.loc[m, "q_bh"] = bh(T03.loc[m, "p_heterogeneity"].values)
+    T03.to_csv(TABLE_DIR / "pp_T03_zone_heterogeneity.csv", index=False)
+    print(f"done in {time.time() - t0:.0f}s")
+
+
+# ----------------------------------------------------------------------------
+# Step 37 [active] — Classifier audit: persistence baseline, LOZO vs spatial-block AUC, SHAP vs within-zone null (100 draws)
+# source: scripts/37_classifier_attribution_recheck.py
+# ----------------------------------------------------------------------------
+def step_37():
+    """
+    Paper 4 / Step 37: classifier and attribution re-check (Sci Rep
+    resubmission, Dec 2026).
+
+    Reviewer points answered here
+      * R3: per-zone AUCs need confidence intervals and positive counts; check
+        leave-one-zone-out (LOZO) for leakage.
+      * R3: "convergence" of attribution methods needs a null model.
+      * R1: re-run without samples whose charge-balance error is >10 %; do not
+        feed PCMCI-derived features into the learner whose attribution is then
+        compared with PCMCI.
+
+    Part A - endpoint classification (Tier B, target As_dry > 50 or > 10 ug/L)
+      Feature sets
+        published : lat, lon, depth, zone one-hots, all 16 wet-season analytes
+                    (As_wet included) and 6 seasonal remote-sensing drivers.
+                    Same as script 13, so RF/LOZO must reproduce bl_T05.
+        noAs      : published minus As_wet.
+        persist   : no model; the score is As_wet itself. Tells how much of
+                    the AUC is plain persistence of the wet-season value.
+      Models      : RF (script 13 settings), logistic regression.
+      CV          : LOZO (4 folds) and spatial-block 5-fold (0.25 deg cells).
+      Subsets     : all wells; wells passing |CBE| <= 10 % in both seasons.
+      Metrics     : per fold n, positives, AUC with 1000-rep stratified bootstrap
+                    CI (not computed with < 3 positives); pooled out-of-fold AUC
+                    with CI; mean of fold AUCs (the statistic published before).
+
+    Part B - attribution convergence with a null
+      RF on the noAs feature set (reduced geochemistry: no EC/TDS) trained on
+      all wells; mean |SHAP| share per feature, pooled and per zone.
+      Null: labels permuted within zone (N_NULL times), RF + SHAP refit.
+      Per-feature p = share of null draws with SHAP share >= observed; BH.
+      Convergence: Jaccard between the RF top-k geochemistry set and the PCMCI+
+      As-adjacent set (pp_T02, primary spec, freq_block >= 0.5), compared with
+      the same Jaccard under the permuted-label null.
+      NB the two targets differ (exceedance level vs seasonal dAs), so agreement
+      is corroboration, not replication.
+
+    Part C - MAGNET leakage audit is static (code reading), written into the
+      summary. MAGNET is not re-trained here.
+    """
+    from pathlib import Path
+    import sys
+    import time
+    import warnings
+
+    import numpy as np
+    import pandas as pd
+    import shap
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.impute import SimpleImputer
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.metrics import average_precision_score, roc_auc_score
+    from sklearn.model_selection import GroupKFold
+    from sklearn.preprocessing import StandardScaler
+
+    warnings.filterwarnings("ignore")
+
+    QUICK = "--quick" in sys.argv
+    N_BOOT_CI = 200 if QUICK else 1000
+    N_NULL = 10 if QUICK else 100
+    for _a in sys.argv:
+        if _a.startswith("--null="):
+            N_NULL = int(_a.split("=")[1])
+    BLOCK_DEG = 0.25
+    MIN_POS_CI = 3
+    TOPK = 3
+    rng = np.random.default_rng(RANDOM_SEED)
+    T0 = time.time()
+    SFX = "" if N_NULL in (10, 100) else f"_null{N_NULL}"
+    LOG = open(TABLE_DIR / f"cr37_run{SFX}.log", "w")
+
+
+    def log(*a):
+        s = " ".join(str(x) for x in a)
+        print(s, flush=True)
+        LOG.write(s + "\n"); LOG.flush()
+
+
+    # ---------------------------------------------------------------- data
+    ZONES = ["Z1_Ganges_Tidal", "Z2_Meghna_Estuarine", "Z3_Chittagong_Coastal", "Z4_Inland"]
+    DRV = ["dNDVI_seasonal", "dEVI_seasonal", "dGRACE_TWS_seasonal",
+           "dtemp_C_seasonal", "dtp_mm_seasonal", "dswvl1_seasonal"]
+    tier_b = pd.read_parquet(PROCESSED_DIR / "tier_B_seasonal_wide.parquet")
+    drv = pd.read_parquet(PROCESSED_DIR / "drivers_gee_wide.parquet")
+    df = tier_b.merge(drv[["well_id"] + DRV], left_on="ID_norm_p4", right_on="well_id", how="inner")
+    df = df[df["Zone"].isin(ZONES)].copy()
+    df = df.dropna(subset=["As_dry", "Latitude", "Longitude"]).reset_index(drop=True)
+    df["Depth_m"] = pd.to_numeric(df["Depth"], errors="coerce")
+    for z in ZONES:
+        df[f"is_{z}"] = (df["Zone"] == z).astype(int)
+    df["block"] = (np.floor(df["Latitude"] / BLOCK_DEG).astype(int).astype(str) + "_"
+                   + np.floor(df["Longitude"] / BLOCK_DEG).astype(int).astype(str))
+    df["cbe_pass"] = (df["CBE_pct_wet"].abs() <= 10) & (df["CBE_pct_dry"].abs() <= 10)
+    log(f"Tier B rows after driver merge: {len(df)}; CBE-pass both seasons: {int(df.cbe_pass.sum())}")
+
+    LOC = ["Latitude", "Longitude", "Depth_m"] + [f"is_{z}" for z in ZONES]
+    GEO_ALL = [f"{p}_wet" for p in GEOCHEM_PARAMS]
+    FEATSETS = {
+        "published": LOC + GEO_ALL + DRV,
+        "noAs": LOC + [c for c in GEO_ALL if c != "As_wet"] + DRV,
+    }
+    THRESHOLDS = {"BD_50": 50.0, "WHO_10": 10.0}
+
+
+    # ---------------------------------------------------------------- models
+    def fit_rf(X, y, n_est=500):
+        m = RandomForestClassifier(n_estimators=n_est, max_features="sqrt", min_samples_leaf=5,
+                                   class_weight="balanced", n_jobs=-1, random_state=RANDOM_SEED)
+        return m.fit(X, y)
+
+
+    def pred(model, Xtr, ytr, Xte):
+        if len(np.unique(ytr)) < 2:
+            return np.full(len(Xte), ytr.mean())
+        imp = SimpleImputer(strategy="median").fit(Xtr)
+        a, b = imp.transform(Xtr), imp.transform(Xte)
+        if model == "RF":
+            return fit_rf(a, ytr).predict_proba(b)[:, 1]
+        sc = StandardScaler().fit(a)
+        m = LogisticRegression(max_iter=2000, class_weight="balanced", random_state=RANDOM_SEED)
+        return m.fit(sc.transform(a), ytr).predict_proba(sc.transform(b))[:, 1]
+
+
+    def auc_ci(y, p):
+        y = np.asarray(y); p = np.asarray(p)
+        npos = int(y.sum())
+        if npos == 0 or npos == len(y):
+            return np.nan, np.nan, np.nan, np.nan
+        auc = roc_auc_score(y, p)
+        ap = average_precision_score(y, p)
+        if npos < MIN_POS_CI:
+            return auc, np.nan, np.nan, ap
+        pos, neg = np.where(y == 1)[0], np.where(y == 0)[0]
+        bs = []
+        for _ in range(N_BOOT_CI):
+            i = np.concatenate([rng.choice(pos, len(pos)), rng.choice(neg, len(neg))])
+            bs.append(roc_auc_score(y[i], p[i]))
+        lo, hi = np.percentile(bs, [2.5, 97.5])
+        return auc, lo, hi, ap
+
+
+    def folds(d, scheme):
+        if scheme == "LOZO":
+            for z in ZONES:
+                te = np.where(d["Zone"].to_numpy() == z)[0]
+                yield z, np.setdiff1d(np.arange(len(d)), te), te
+        else:
+            gkf = GroupKFold(n_splits=5)
+            for k, (tr, te) in enumerate(gkf.split(d, groups=d["block"])):
+                yield f"block{k + 1}", tr, te
+
+
+    # ---------------------------------------------------------------- part A
+    log("\n== Part A: endpoint classification ==")
+    fold_rows, pooled_rows = [], []
+    for subset in ["all", "cbe_pass"]:
+        d = df if subset == "all" else df[df["cbe_pass"]].reset_index(drop=True)
+        for tname, thr in THRESHOLDS.items():
+            y = (d["As_dry"] > thr).astype(int).to_numpy()
+            for scheme in ["LOZO", "block5"]:
+                configs = [("persist", "As_wet")] + [(fs, m) for fs in FEATSETS for m in ["RF", "LogReg"]]
+                for fs, model in configs:
+                    oof = np.full(len(d), np.nan)
+                    for fold, tr, te in folds(d, scheme):
+                        if fs == "persist":
+                            p = d["As_wet"].to_numpy(float)[te]
+                            p = np.where(np.isnan(p), np.nanmedian(d["As_wet"]), p)
+                        else:
+                            X = d[FEATSETS[fs]].to_numpy(float)
+                            p = pred(model, X[tr], y[tr], X[te])
+                        oof[te] = p
+                        auc, lo, hi, ap = auc_ci(y[te], p)
+                        fold_rows.append(dict(subset=subset, threshold=tname, scheme=scheme, featset=fs,
+                                              model=model, fold=fold, n_test=len(te),
+                                              n_pos=int(y[te].sum()), auc=auc, auc_lo=lo, auc_hi=hi, ap=ap))
+                    auc, lo, hi, ap = auc_ci(y, oof)
+                    fr = pd.DataFrame([r for r in fold_rows if r["subset"] == subset and r["threshold"] == tname
+                                       and r["scheme"] == scheme and r["featset"] == fs and r["model"] == model])
+                    pooled_rows.append(dict(subset=subset, threshold=tname, scheme=scheme, featset=fs, model=model,
+                                            n=len(d), n_pos=int(y.sum()), pooled_auc=auc, pooled_lo=lo,
+                                            pooled_hi=hi, pooled_ap=ap, mean_fold_auc=fr["auc"].mean(),
+                                            sd_fold_auc=fr["auc"].std()))
+                    log(f"  {subset:8s} {tname:6s} {scheme:6s} {fs:9s} {model:6s} pooled AUC "
+                        f"{auc:.3f} [{lo:.3f},{hi:.3f}]  mean-fold {fr['auc'].mean():.3f}")
+    pd.DataFrame(fold_rows).to_csv(TABLE_DIR / "cr_T01_fold_auc.csv", index=False)
+    PA = pd.DataFrame(pooled_rows)
+    PA.to_csv(TABLE_DIR / "cr_T02_pooled_auc.csv", index=False)
+
+    # reproduction check against published bl_T05 (RF, LOZO, BD_50, mean of folds)
+    pub = pd.read_csv(TABLE_DIR / "bl_T05_classification_summary.csv")
+    pub_rf = pub.query("cohort=='Tier_B' and threshold=='BD_50' and model=='RF'")["roc_auc_mean"].iloc[0]
+    ours = PA.query("subset=='all' and threshold=='BD_50' and scheme=='LOZO' and featset=='published' "
+                    "and model=='RF'")["mean_fold_auc"].iloc[0]
+    log(f"\n  reproduction: published RF LOZO BD-50 mean-fold AUC {pub_rf:.4f}  vs here {ours:.4f}  "
+        f"-> {'PASS' if abs(pub_rf - ours) < 0.005 else 'CHECK'}")
+
+
+    # ---------------------------------------------------------------- part B
+    log("\n== Part B: RF-SHAP attribution with permutation null ==")
+    GEO_RED = [v for v in GEOCHEM_PARAMS if v not in ("As", "EC", "TDS")]
+    FB = LOC + [f"{v}_wet" for v in GEO_RED] + DRV
+    X = SimpleImputer(strategy="median").fit_transform(df[FB].to_numpy(float))
+    y = (df["As_dry"] > 50).astype(int).to_numpy()
+    zone = df["Zone"].to_numpy()
+    geo_idx = [FB.index(f"{v}_wet") for v in GEO_RED]
+
+
+    def shap_shares(yv):
+        m = fit_rf(X, yv, n_est=300)
+        sv = shap.TreeExplainer(m).shap_values(X, check_additivity=False)
+        sv = sv[1] if isinstance(sv, list) else (sv[..., 1] if sv.ndim == 3 else sv)
+        a = np.abs(sv)
+        out = {"pooled": a.mean(0) / a.mean(0).sum()}
+        for z in ZONES:
+            az = a[zone == z].mean(0)
+            out[z] = az / az.sum()
+        return out
+
+
+    obs = shap_shares(y)
+    null = {k: [] for k in obs}
+    for i in range(N_NULL):
+        yp = y.copy()
+        for z in ZONES:
+            idx = np.where(zone == z)[0]
+            yp[idx] = rng.permutation(yp[idx])
+        s = shap_shares(yp)
+        for k in s:
+            null[k].append(s[k])
+        if (i + 1) % 10 == 0:
+            log(f"  null draw {i + 1}/{N_NULL}  ({time.time() - T0:.0f}s)")
+
+
+    def bh(p):
+        p = np.asarray(p, float); n = len(p); o = np.argsort(p)
+        q = np.empty(n); q[o] = np.minimum.accumulate((p[o] * n / np.arange(1, n + 1))[::-1])[::-1]
+        return np.minimum(q, 1)
+
+
+    pcm = pd.read_csv(TABLE_DIR / "pp_T02_bootstrap.csv").query("cohort=='TierB_seasonal'")
+    shap_rows, conv_rows = [], []
+    for k in obs:
+        nk = np.array(null[k])
+        p = np.array([(np.sum(nk[:, j] >= obs[k][j]) + 1) / (len(nk) + 1) for j in range(len(FB))])
+        q = np.full(len(FB), np.nan); q[geo_idx] = bh(p[geo_idx])
+        for j, f in enumerate(FB):
+            shap_rows.append(dict(level=k, feature=f, is_geochem=j in geo_idx, shap_share=obs[k][j],
+                                  null_mean=nk[:, j].mean(), null_p95=np.percentile(nk[:, j], 95),
+                                  p_perm=p[j], q_bh_geochem=q[j]))
+        # convergence with PCMCI+
+        stratum = "pooled" if k == "pooled" else "zone"
+        lev = "all" if k == "pooled" else k
+        pc = pcm[(pcm["stratum"] == stratum) & (pcm["level"] == lev)]
+        pc_set = set(pc.loc[pc["freq_block"] >= 0.5, "variable"])
+        def topk(sh):
+            g = sh[geo_idx]; order = np.argsort(-g)[:TOPK]
+            return {GEO_RED[i] for i in order}
+        def jac(a, b):
+            return len(a & b) / len(a | b) if (a | b) else np.nan
+        t_obs = topk(obs[k]); j_obs = jac(t_obs, pc_set)
+        j_null = np.array([jac(topk(s), pc_set) for s in nk])
+        conv_rows.append(dict(level=k, pcmci_set=",".join(sorted(pc_set)) or "(none)",
+                              rf_top3=",".join(sorted(t_obs)), jaccard=j_obs,
+                              null_mean_jaccard=np.nanmean(j_null) if len(pc_set) else np.nan,
+                              p_perm=((np.sum(j_null >= j_obs) + 1) / (len(j_null) + 1)) if len(pc_set) else np.nan))
+        log(f"  {k:22s} RF top3={sorted(t_obs)}  PCMCI+={sorted(pc_set)}  J={j_obs:.2f}  "
+            f"null J={np.nanmean(j_null):.2f}  p={conv_rows[-1]['p_perm']}")
+
+    pd.DataFrame(shap_rows).to_csv(TABLE_DIR / f"cr_T03_shap_permutation{SFX}.csv", index=False)
+    pd.DataFrame(conv_rows).to_csv(TABLE_DIR / f"cr_T04_convergence_null{SFX}.csv", index=False)
+
+    sh = pd.DataFrame(shap_rows)
+    log("\n  geochem features significant (q<0.05) by level:")
+    for k, g in sh[sh.is_geochem].groupby("level"):
+        sig = g[g.q_bh_geochem < 0.05].sort_values("shap_share", ascending=False)
+        log(f"    {k:22s} " + (", ".join(f"{r.feature}({r.shap_share:.3f})" for r in sig.itertuples()) or "none"))
+
+    log(f"\nDone in {time.time() - T0:.0f}s")
+    LOG.close()
+
+
+# ----------------------------------------------------------------------------
+# Step 37n [active] — Classifier audit with 1000-draw SHAP null (reported in SI)
+# source: scripts/37_classifier_attribution_recheck.py --null=1000
+# ----------------------------------------------------------------------------
+def step_37n():
+    _saved = sys.argv
+    sys.argv = [sys.argv[0]] + ['--null=1000']
+    try:
+        step_37()
+    finally:
+        sys.argv = _saved
+
+# ----------------------------------------------------------------------------
+# Step 38 [active] — Ion ratios: Na/Cl, BEX, CAI-1; season-matched decadal comparisons
+# source: scripts/38_ion_ratios_bex.py
+# ----------------------------------------------------------------------------
+def step_38():
+    """
+    Paper 4 / Step 38: ion ratios and base-exchange index (Sci Rep
+    resubmission, Dec 2026).
+
+    Reviewer 1 asked for Ca, Mg, Na, K and NO3 changes, the Na/Cl ratio and a
+    base-exchange index, so that "freshening" is shown with hydrochemistry and
+    not inferred from Cl alone, and for zone differences to be tested directly.
+
+    Data
+      Decadal : data/processed/tier_C_decadal_wide_v2.parquet (script 36): 2012-13
+                baseline vs 2021 dry-season samples, one row per paired well.
+      Seasonal: data/processed/tier_B_seasonal_wide.parquet, 2020 wet vs 2021 dry.
+                Reported so the decadal change can be read against the size of a
+                plain wet-to-dry swing (the 2012-13 baseline is mostly wet season).
+
+    Indices (meq/L unless stated)
+      Na/Cl  molar ratio; seawater 0.86. Above it: Na gained by cation exchange
+             (freshening of a once-saline aquifer). Below it: Na lost by exchange
+             (active salinisation) or halite-free saline input.
+      BEX    Stuyfzand base-exchange index = Na + K + Mg - 1.0716 Cl. Positive:
+             freshening; negative: salinisation; ~0: equilibrium.
+      CAI-1  chloro-alkaline index = (Cl - (Na + K)) / Cl; negative means
+             reverse ion exchange (Ca/Mg in water swapped for Na on clays).
+
+    Tests per cohort, per stratum (pooled, zone): median of each epoch, median
+    paired change with a 2000-rep well bootstrap CI, Wilcoxon signed-rank, BH
+    across variables within stratum. Between-zone Kruskal-Wallis on the
+    changes (BH across variables). McNemar on the share of wells with BEX > 0.
+    """
+    from pathlib import Path
+    import sys
+    import warnings
+
+    import numpy as np
+    import pandas as pd
+    from scipy import stats
+
+    warnings.filterwarnings("ignore")
+
+    rng = np.random.default_rng(RANDOM_SEED)
+    N_BOOT = 2000
+    EQW = {"Na": 22.990, "K": 39.098 / 1, "Ca": 40.078 / 2, "Mg": 24.305 / 2,
+           "Cl": 35.453, "HCO3": 61.017, "SO4": 96.06 / 2, "NO3": 62.004}
+    IONS = ["Ca", "Mg", "Na", "K", "Cl", "HCO3", "SO4", "NO3"]
+    DERIVED = ["NaCl_molar", "BEX_meq", "CAI1"]
+    LOG = open(TABLE_DIR / "ir_run.log", "w")
+
+
+    def log(*a):
+        s = " ".join(str(x) for x in a)
+        print(s, flush=True)
+        LOG.write(s + "\n")
+
+
+    def add_indices(w, sfx):
+        meq = {i: w[f"{i}_{sfx}"] / EQW[i] for i in ["Na", "K", "Mg", "Cl"]}
+        w[f"NaCl_molar_{sfx}"] = meq["Na"] / meq["Cl"]
+        w[f"BEX_meq_{sfx}"] = meq["Na"] + meq["K"] + meq["Mg"] - 1.0716 * meq["Cl"]
+        w[f"CAI1_{sfx}"] = (meq["Cl"] - (meq["Na"] + meq["K"])) / meq["Cl"]
+
+
+    def bh(p):
+        p = np.asarray(p, float); ok = ~np.isnan(p); q = np.full(len(p), np.nan)
+        if ok.sum():
+            pp = p[ok]; n = len(pp); o = np.argsort(pp)
+            qq = np.empty(n); qq[o] = np.minimum.accumulate((pp[o] * n / np.arange(1, n + 1))[::-1])[::-1]
+            q[ok] = np.minimum(qq, 1)
+        return q
+
+
+    def boot_ci(d):
+        d = d[~np.isnan(d)]
+        if len(d) < 5:
+            return np.nan, np.nan
+        b = np.median(rng.choice(d, (N_BOOT, len(d))), axis=1)
+        return tuple(np.percentile(b, [2.5, 97.5]))
+
+
+    C = pd.read_parquet(PROCESSED_DIR / "tier_C_decadal_wide_v2.parquet")
+    B = pd.read_parquet(PROCESSED_DIR / "tier_B_seasonal_wide.parquet")
+    COH = [("TierC_decadal", C, "2012", "2021dry"), ("TierB_seasonal", B, "wet", "dry")]
+
+    rows, kw_rows, mc_rows = [], [], []
+    for cname, w, a, b in COH:
+        w = w.copy()
+        add_indices(w, a); add_indices(w, b)
+        for v in IONS + DERIVED:
+            w[f"d_{v}"] = w[f"{v}_{b}"] - w[f"{v}_{a}"]
+        strata = [("pooled", w)] + list(w.groupby("Zone"))
+        for lev, g in strata:
+            block = []
+            for v in IONS + DERIVED:
+                d = g[f"d_{v}"].to_numpy(float)
+                ok = ~np.isnan(d)
+                p = stats.wilcoxon(d[ok]).pvalue if ok.sum() >= 10 and np.any(d[ok] != 0) else np.nan
+                lo, hi = boot_ci(d)
+                block.append(dict(cohort=cname, level=lev, variable=v, n=int(ok.sum()),
+                                  median_before=np.nanmedian(g[f"{v}_{a}"]),
+                                  median_after=np.nanmedian(g[f"{v}_{b}"]),
+                                  median_change=np.nanmedian(d), ci_lo=lo, ci_hi=hi,
+                                  share_increase=np.mean(d[ok] > 0), p_wilcoxon=p))
+            q = bh([r["p_wilcoxon"] for r in block])
+            for r, qq in zip(block, q):
+                r["q_bh"] = qq
+            rows += block
+            # BEX sign shift (McNemar exact on discordant pairs)
+            s0 = g[f"BEX_meq_{a}"] > 0; s1 = g[f"BEX_meq_{b}"] > 0
+            ok = g[f"BEX_meq_{a}"].notna() & g[f"BEX_meq_{b}"].notna()
+            n01 = int((~s0 & s1 & ok).sum()); n10 = int((s0 & ~s1 & ok).sum())
+            pm = stats.binomtest(n01, n01 + n10).pvalue if n01 + n10 else np.nan
+            mc_rows.append(dict(cohort=cname, level=lev, n=int(ok.sum()),
+                                share_BEXpos_before=float(s0[ok].mean()), share_BEXpos_after=float(s1[ok].mean()),
+                                to_freshening=n01, to_salinising=n10, p_mcnemar_exact=pm))
+        kb = []
+        for v in IONS + DERIVED:
+            grp = [g[f"d_{v}"].dropna().to_numpy() for _, g in w.groupby("Zone") if g[f"d_{v}"].notna().sum() >= 10]
+            h, p = stats.kruskal(*grp) if len(grp) >= 2 else (np.nan, np.nan)
+            kb.append(dict(cohort=cname, variable=v, n_zones=len(grp), H=h, p_kw=p))
+        q = bh([r["p_kw"] for r in kb])
+        for r, qq in zip(kb, q):
+            r["q_bh"] = qq
+        kw_rows += kb
+
+    T1 = pd.DataFrame(rows); T2 = pd.DataFrame(kw_rows); T3 = pd.DataFrame(mc_rows)
+    T1.to_csv(TABLE_DIR / "ir_T01_paired_change.csv", index=False)
+    T2.to_csv(TABLE_DIR / "ir_T02_zone_kruskal.csv", index=False)
+    T3.to_csv(TABLE_DIR / "ir_T03_bex_sign_shift.csv", index=False)
+
+    pd.set_option("display.width", 200)
+    for cname, *_ in COH:
+        log(f"\n==== {cname}: median change [95% CI] (q) ====")
+        t = T1[T1.cohort == cname]
+        piv = t.assign(cell=t.apply(lambda r: f"{r.median_change:.3g} [{r.ci_lo:.3g},{r.ci_hi:.3g}]"
+                                    + ("*" if r.q_bh < 0.05 else ""), axis=1)).pivot(index="variable", columns="level", values="cell")
+        log(piv.loc[IONS + DERIVED].to_string())
+        log("\n  medians before -> after (Na/Cl, BEX):")
+        for r in t[t.variable.isin(["NaCl_molar", "BEX_meq"])].itertuples():
+            log(f"    {r.level:22s} {r.variable:10s} {r.median_before:.3f} -> {r.median_after:.3f}")
+        log("\n  Kruskal-Wallis across zones (q):")
+        log(T2[T2.cohort == cname][["variable", "H", "p_kw", "q_bh"]].round(4).to_string(index=False))
+        log("\n  BEX>0 share and McNemar:")
+        log(T3[T3.cohort == cname].round(3).to_string(index=False))
+    LOG.close()
+
+
+    # ---------------------------------------------------------------- season-matched
+    # Tier C v2 pairs a mostly-wet 2012-13 baseline with a 2021 dry endpoint, and
+    # Tier B shows that a single wet->dry swing moves Na/Cl and BEX by about as
+    # much. Re-pair by season (as script 35 does): S2 2012-13 wet vs 2020 wet,
+    # S3 2012-13 dry vs 2021 dry. Needs the Paper 3 sample-level tables (SSD Ex).
+    LOG = open(TABLE_DIR / "ir_run.log", "a")
+    old = pd.read_csv(PAPER3_TABLES / "old_harmonized.csv", low_memory=False)
+    new = pd.read_csv(PAPER3_TABLES / "new_harmonized.csv", low_memory=False)
+    mw = pd.read_csv(PAPER3_TABLES / "matched_wells_zoned.csv", low_memory=False)
+    keys = set(mw.dropna(subset=["Cl", "As"], how="all")["pair_key"])
+    zone_of = mw.dropna(subset=["Zone"]).drop_duplicates("ID_norm").set_index("ID_norm")["Zone"]
+    for d in (old, new):
+        d["pair_key"] = d["ID_norm"].astype(str) + "_" + d["Depth_bin"].astype(str)
+        d["cbe_ok"] = d["CBE"].abs() <= 10
+
+
+    def cellf(d, season, cbe_only):
+        s = d[(d["Season"] == season) & d["pair_key"].isin(keys)]
+        if cbe_only:
+            s = s[s["cbe_ok"]]
+        return s.groupby("pair_key")[["Na", "K", "Mg", "Cl", "Ca"]].mean()
+
+
+    sm_rows = []
+    for scen, sa, sb in [("S2_wet_matched_2012wet_vs_2020wet", "Wet", "Wet"),
+                         ("S3_dry_matched_2012dry_vs_2021dry", "Dry", "Dry")]:
+        for cbe_only in (False, True):
+            f = cellf(old, sa, cbe_only).join(cellf(new, sb, cbe_only), lsuffix="_a", rsuffix="_b", how="inner")
+            add_indices(f, "a"); add_indices(f, "b")
+            f["Zone"] = f.index.str.rsplit("_", n=1).str[0].map(zone_of)
+            for lev, g in [("pooled", f)] + list(f.groupby("Zone")):
+                for v in ["Cl", "Na", "NaCl_molar", "BEX_meq"]:
+                    d = (g[f"{v}_b"] - g[f"{v}_a"]).to_numpy(float); d = d[~np.isnan(d)]
+                    p = stats.wilcoxon(d).pvalue if len(d) >= 10 else np.nan
+                    lo, hi = boot_ci(d)
+                    sm_rows.append(dict(scenario=scen, cbe_pass_only=cbe_only, level=lev, variable=v, n=len(d),
+                                        median_before=np.nanmedian(g[f"{v}_a"]), median_after=np.nanmedian(g[f"{v}_b"]),
+                                        median_change=np.median(d) if len(d) else np.nan, ci_lo=lo, ci_hi=hi,
+                                        p_wilcoxon=p))
+    SM = pd.DataFrame(sm_rows)
+    SM["q_bh"] = np.nan
+    for _, idx in SM.groupby(["scenario", "cbe_pass_only", "level"]).groups.items():
+        SM.loc[idx, "q_bh"] = bh(SM.loc[idx, "p_wilcoxon"].to_numpy())
+    SM.to_csv(TABLE_DIR / "ir_T04_season_matched_ratios.csv", index=False)
+    log("\n==== season-matched decadal change (2012-13 vs 2020-21, same season) ====")
+    for (scen, cb), g in SM.groupby(["scenario", "cbe_pass_only"]):
+        log(f"\n  {scen}  CBE-pass only={cb}")
+        for r in g.itertuples():
+            log(f"    {r.level:22s} {r.variable:10s} n={r.n:3d}  {r.median_before:9.3f} -> {r.median_after:9.3f}  "
+                f"d={r.median_change:9.3f} [{r.ci_lo:.3f},{r.ci_hi:.3f}] q={r.q_bh:.3g}")
+    LOG.close()
+
+
+# ----------------------------------------------------------------------------
+# Step 39 [active] — Log-ratio change vs difference form (method-bias check), block bootstrap
+# source: scripts/39_logratio_method_bias.py
+# ----------------------------------------------------------------------------
+def step_39():
+    """
+    Paper 4 / Step 39: method-bias robustness of the seasonal As links (Sci Rep
+    resubmission, Dec 2026).
+
+    Why
+      Paper 2 (JHMA 2027) reports Fe, Mn and Cu by UV-VIS in the 2020 wet
+      campaign and by AAS in the 2021 dry campaign. Script 38 also shows a
+      campaign-wide offset in 2021-dry Na/Cl, HCO3 and K. A constant
+      multiplicative bias between campaigns (dry = k * true) enters the plain
+      difference dry - wet in proportion to concentration, but cancels in the
+      log ratio log(dry) - log(wet), where it becomes a constant that a
+      correlation ignores.
+
+    What
+      Tier B, PCMCI+ primary spec of script 36 (reduced set without EC/TDS,
+      rank test, alpha 0.01, max 4 conditions), run on
+        diff     : dry - wet (as in script 36)
+        logratio : log(dry + c) - log(wet + c), c = 5th percentile of positive
+                   values (pH and Eh stay as differences)
+      for strata pooled, zones and shallow/deep; 200 spatial-block (0.25 deg)
+      bootstraps per stratum and Delta form.
+
+    Outputs  lr_T01_point_estimates.csv, lr_T02_block_bootstrap.csv, lr_run.log
+      --cbe   same, restricted to |CBE| <= 10 % in both seasons (suffix _cbe)
+    """
+    from pathlib import Path
+    import sys
+    import time
+    import warnings
+
+    import numpy as np
+    import pandas as pd
+    from scipy import stats
+    from tigramite import data_processing as pp
+    from tigramite.independence_tests.parcorr import ParCorr
+    from tigramite.pcmci import PCMCI
+
+    warnings.filterwarnings("ignore")
+
+    QUICK = "--quick" in sys.argv
+    N_BOOT = 20 if QUICK else 200
+    ALPHA, MAX_COND, BLOCK_DEG, MIN_N = 0.01, 4, 0.25, 30
+    V = ["As", "Fe", "Mn", "PO4", "pH", "Eh", "Cl", "Na", "HCO3", "SO4", "NO3", "Ca", "Mg", "K"]
+    rng = np.random.default_rng(RANDOM_SEED)
+    T0 = time.time()
+    CBE = "--cbe" in sys.argv   # R1: re-run on wells passing |CBE| <= 10 % in both seasons
+    SFX = "_cbe" if CBE else ""
+    LOG = open(TABLE_DIR / f"lr_run{SFX}.log", "w")
+
+
+    def log(*a):
+        s = " ".join(str(x) for x in a)
+        print(s, flush=True)
+        LOG.write(s + "\n"); LOG.flush()
+
+
+    B = pd.read_parquet(PROCESSED_DIR / "tier_B_seasonal_wide.parquet")
+    B["block"] = (np.floor(B["Latitude"] / BLOCK_DEG).astype(int).astype(str) + "_"
+                  + np.floor(B["Longitude"] / BLOCK_DEG).astype(int).astype(str))
+    if CBE:
+        B = B[(B["CBE_pct_wet"].abs() <= 10) & (B["CBE_pct_dry"].abs() <= 10)].copy()
+        log(f"CBE-pass subset: {len(B)} wells")
+    B["shallow_deep"] = np.where(pd.to_numeric(B["Depth"], errors="coerce") > 150,
+                                 "deep >150 m", "shallow <=150 m")
+
+
+    def deltas(df, form):
+        out = {}
+        for v in V:
+            w, d = df[f"{v}_wet"], df[f"{v}_dry"]
+            if form == "logratio" and v not in ("pH", "Eh"):
+                both = pd.concat([B[f"{v}_wet"], B[f"{v}_dry"]])
+                c = max(np.nanpercentile(both[both > 0], 5), 1e-3)
+                out[v] = np.log(d.clip(lower=0) + c) - np.log(w.clip(lower=0) + c)
+            else:
+                out[v] = d - w
+        out = pd.DataFrame(out)
+        out["block"] = df["block"].values
+        return out.dropna()
+
+
+    def rank_normal(X):
+        r = np.apply_along_axis(stats.rankdata, 0, X)
+        return stats.norm.ppf((r - 0.5) / X.shape[0])
+
+
+    def as_links(X):
+        pc = PCMCI(dataframe=pp.DataFrame(rank_normal(X), var_names=V),
+                   cond_ind_test=ParCorr(significance="analytic"), verbosity=0)
+        r = pc.run_pcmciplus(tau_min=0, tau_max=0, pc_alpha=ALPHA, max_conds_dim=MAX_COND)
+        g, val, p = r["graph"][:, :, 0], r["val_matrix"][:, :, 0], r["p_matrix"][:, :, 0]
+        return {V[i]: (g[i, 0], val[i, 0], p[i, 0]) for i in range(1, len(V)) if g[i, 0] != ""}
+
+
+    strata = [("pooled", "all", B)] + [("zone", z, g) for z, g in B.groupby("Zone")] \
+        + [("depth", z, g) for z, g in B.groupby("shallow_deep")]
+    pt_rows, bs_rows = [], []
+    for stratum, level, g in strata:
+        for form in ["diff", "logratio"]:
+            D = deltas(g, form)
+            if len(D) < MIN_N:
+                continue
+            X, blocks = D[V].to_numpy(float), D["block"].to_numpy()
+            links = as_links(X)
+            for v, (o, r, p) in links.items():
+                pt_rows.append(dict(stratum=stratum, level=level, form=form, n=len(D), variable=v,
+                                    orientation=o, partial_r=r, p=p))
+            ub = np.unique(blocks); idx_of = {b: np.where(blocks == b)[0] for b in ub}
+            cnt = dict.fromkeys(V[1:], 0)
+            for _ in range(N_BOOT):
+                idx = np.concatenate([idx_of[b] for b in rng.choice(ub, len(ub))])
+                try:
+                    for v in as_links(X[idx]):
+                        cnt[v] += 1
+                except Exception:
+                    pass
+            for v in V[1:]:
+                bs_rows.append(dict(stratum=stratum, level=level, form=form, n=len(D), blocks=len(ub),
+                                    variable=v, freq_block=cnt[v] / N_BOOT))
+            top = sorted(((v, c / N_BOOT) for v, c in cnt.items() if c / N_BOOT >= 0.3), key=lambda t: -t[1])
+            log(f"{level:22s} {form:8s} n={len(D):3d} point={ {v: round(x[1], 2) for v, x in links.items()} } "
+                f"block>=0.3: {[(v, round(f, 2)) for v, f in top]}  ({time.time() - T0:.0f}s)")
+
+    pd.DataFrame(pt_rows).to_csv(TABLE_DIR / f"lr_T01_point_estimates{SFX}.csv", index=False)
+    pd.DataFrame(bs_rows).to_csv(TABLE_DIR / f"lr_T02_block_bootstrap{SFX}.csv", index=False)
+    log(f"Done in {time.time() - T0:.0f}s")
+    LOG.close()
+
+
+# ----------------------------------------------------------------------------
+# Step 39c [active] — Log-ratio check restricted to wells passing |CBE|<=10% in both seasons
+# source: scripts/39_logratio_method_bias.py --cbe
+# ----------------------------------------------------------------------------
+def step_39c():
+    _saved = sys.argv
+    sys.argv = [sys.argv[0]] + ['--cbe']
+    try:
+        step_39()
+    finally:
+        sys.argv = _saved
+
+# ----------------------------------------------------------------------------
+# Step 40 [active] — Resubmission figures (Figs 1-4, Fig S1)
+# source: scripts/40_resubmission_figures.py
+# ----------------------------------------------------------------------------
+def step_40():
+    """
+    Paper 4 / Step 40: main and supplementary figures for the Sci Rep
+    resubmission (Dec 2026). Reads only the tables written by scripts 35-39
+    (plus the cohort parquets for the map), so every figure traces to a table.
+
+      rv_F1_study_area.png         wells by zone, seasonal and decadal cohorts
+      rv_F2_comparability.png      what the three campaigns can and cannot support
+      rv_F3_seasonal_links.png     seasonal As links: stability, zone test, log-ratio
+      rv_F4_decadal_change.png     decadal change, season-matched
+      rv_S1_classifier.png         classifier vs persistence baseline
+
+    Colour: categorical slots 1-3 of the reference palette (blue, orange, aqua;
+    all-pairs validated) for the three coastal zones; Z4 Inland in neutral grey;
+    marker shape is the second encoding. Single-series panels use slot 1.
+    """
+    from pathlib import Path
+    import sys
+
+    import geopandas as gpd
+    import matplotlib.pyplot as plt
+    import numpy as np
+    import pandas as pd
+
+
+    T = TABLE_DIR
+    INK, INK2, GRID = "#191919", "#666666", "#e3e3e3"
+    BLUE, ORANGE, AQUA, GREY = "#257de0", "#f47230", "#00b894", "#9a9a9a"
+    ZONES = ["Z1_Ganges_Tidal", "Z2_Meghna_Estuarine", "Z3_Chittagong_Coastal", "Z4_Inland"]
+    ZLAB = {"Z1_Ganges_Tidal": "Z1 Ganges Tidal", "Z2_Meghna_Estuarine": "Z2 Meghna Estuarine",
+            "Z3_Chittagong_Coastal": "Z3 Chittagong Coastal", "Z4_Inland": "Z4 Inland"}
+    ZCOL = dict(zip(ZONES, [BLUE, ORANGE, AQUA, GREY]))
+    ZMRK = dict(zip(ZONES, ["o", "s", "^", "D"]))
+
+    plt.rcParams.update({
+        "font.family": "DejaVu Sans", "font.size": 8, "axes.labelsize": 8, "axes.titlesize": 9,
+        "axes.edgecolor": INK2, "axes.labelcolor": INK, "xtick.color": INK2, "ytick.color": INK2,
+        "text.color": INK, "axes.linewidth": 0.6, "xtick.major.width": 0.6, "ytick.major.width": 0.6,
+        "axes.spines.top": False, "axes.spines.right": False, "legend.frameon": False,
+        "savefig.dpi": 300, "savefig.bbox": "tight", "figure.facecolor": "white",
+    })
+
+
+    def panel(ax, letter):
+        ax.text(-0.12, 1.04, letter, transform=ax.transAxes, fontsize=10, fontweight="bold", va="bottom")
+
+
+    def hgrid(ax, axis="y"):
+        ax.grid(axis=axis, color=GRID, lw=0.5); ax.set_axisbelow(True)
+
+
+    # ================================================================ F1 map
+    B = pd.read_parquet(PROCESSED_DIR / "tier_B_seasonal_wide.parquet")
+    C = pd.read_parquet(PROCESSED_DIR / "tier_C_decadal_wide_v2.parquet")
+    geo = GIS_DISTRICTS
+    dist = gpd.read_file(geo)
+    fig, axs = plt.subplots(1, 2, figsize=(7.2, 4.3))
+    for ax, w, title in [(axs[0], B, f"Seasonal: 2020 wet vs 2021 dry\n(n = {len(B)} wells)"),
+                         (axs[1], C, f"Decadal: 2012–13 vs 2021\n(n = {len(C)} wells)")]:
+        dist.plot(ax=ax, facecolor="#f4f4f4", edgecolor="#c8c8c8", lw=0.3)
+        for z in ZONES:
+            g = w[w["Zone"] == z]
+            if len(g):
+                ax.scatter(g["Longitude"], g["Latitude"], s=9, marker=ZMRK[z], facecolor=ZCOL[z],
+                           edgecolor="white", lw=0.3, label=f"{ZLAB[z]} ({len(g)})", zorder=3)
+        ax.set_title(title, loc="left"); ax.set_aspect("equal")
+        ax.set_xlabel("Longitude (°E)"); ax.set_ylabel("Latitude (°N)")
+        ax.set_xlim(88.0, 92.8); ax.set_ylim(20.5, 26.7)
+        ax.legend(loc="upper right", fontsize=6.5, handletextpad=0.3, markerscale=1.4)
+    panel(axs[0], "a"); panel(axs[1], "b")
+    fig.savefig(FIGURE_DIR / "rv_F1_study_area.png"); plt.close(fig)
+
+    # ================================================================ F2 comparability
+    cal = pd.read_csv(T / "ca_T02_sampling_calendar.csv")
+    cbe = pd.read_csv(T / "ca_T03_cbe_by_epoch.csv")
+    asi = pd.read_csv(T / "ca_T07_arsenic_interval.csv")
+    fig, axs = plt.subplots(2, 2, figsize=(7.2, 5.6))
+    # a calendar: campaign x calendar month grid (sample counts)
+    ax = axs[0, 0]
+    cal = cal[cal["month"] != "NaT"].copy()
+    cal["mo"] = pd.PeriodIndex(cal["month"], freq="M")
+    cal["camp"] = np.where(cal["src"].str.startswith("2012"), "2012–13 ", "2020–21 ") + cal["Season"].str.lower()
+    cal["moy"] = [p.month for p in cal["mo"]]
+    camps = ["2012–13 wet", "2012–13 dry", "2020–21 wet", "2020–21 dry"]
+    G = cal.groupby(["camp", "moy"])["n_samples"].sum().unstack().reindex(index=camps, columns=range(1, 13)).fillna(0)
+    ax.imshow(np.where(G.values > 0, np.log10(G.values + 1), np.nan), cmap="Blues", vmin=0, vmax=2.6, aspect="auto")
+    for i in range(G.shape[0]):
+        for j in range(12):
+            v = int(G.values[i, j])
+            if v:
+                ax.text(j, i, str(v), ha="center", va="center", fontsize=6.5, color="white" if v > 40 else INK)
+    ax.set_xticks(range(12), list("JFMAMJJASOND")); ax.set_yticks(range(4), camps)
+    ax.tick_params(length=0); [sp.set_visible(False) for sp in ax.spines.values()]
+    ax.set_title("Samples by calendar month (Tier C wells)", loc="left"); panel(ax, "a")
+    # b CBE share > 10 %
+    ax = axs[0, 1]
+    cb = cbe[cbe["set"].str.contains("all GW")].copy()
+    cb["lab"] = cb["set"].str.replace(" all GW", "") + " " + cb["season"].str.lower()
+    ax.barh(cb["lab"], cb["share_gt10"] * 100, color=BLUE, height=0.6)
+    for y, v in enumerate(cb["share_gt10"] * 100):
+        ax.text(v + 1, y, f"{v:.0f}%", va="center", fontsize=7, color=INK)
+    ax.set_xlabel("Samples with |charge-balance error| > 10 % (%)"); ax.set_xlim(0, 100)
+    ax.set_title("Ion-balance quality", loc="left"); hgrid(ax, "x"); panel(ax, "b")
+    # c Na/Cl by campaign: medians from script 38 (season-matched pairs for Z1-Z3,
+    #   Tier B wet/dry for Z4)
+    ax = axs[1, 0]
+    ir4 = pd.read_csv(T / "ir_T04_season_matched_ratios.csv").query("variable=='NaCl_molar' and not cbe_pass_only")
+    ir1 = pd.read_csv(T / "ir_T01_paired_change.csv").query("variable=='NaCl_molar' and cohort=='TierB_seasonal'")
+    camps = ["2012–13 wet", "2012–13 dry", "2020 wet", "2021 dry"]
+    xs = np.arange(4)
+    for z in ZONES:
+        if z == "Z4_Inland":
+            r = ir1[ir1.level == z].iloc[0]
+            y = [np.nan, np.nan, r.median_before, r.median_after]
+        else:
+            w_ = ir4[(ir4.level == z) & ir4.scenario.str.startswith("S2")].iloc[0]
+            d_ = ir4[(ir4.level == z) & ir4.scenario.str.startswith("S3")].iloc[0]
+            y = [w_.median_before, d_.median_before, w_.median_after, d_.median_after]
+        ax.plot(xs, y, marker=ZMRK[z], color=ZCOL[z], lw=1.6, ms=5, label=ZLAB[z])
+    ax.axhline(0.86, color=INK2, lw=0.8, ls="--"); ax.text(-0.1, 0.875, "seawater 0.86", fontsize=6.5, color=INK2)
+    ax.set_xticks(xs, camps); ax.set_ylabel("Median Na/Cl (molar)")
+    ax.legend(fontsize=6.5, loc="upper right")
+    ax.set_title("Na/Cl by campaign", loc="left"); hgrid(ax); panel(ax, "c")
+    # d arsenic interval change
+    ax = axs[1, 1]
+    a = asi[asi["level"] == "all"].set_index("scenario")
+    order = ["S0_as_published", "S1_dry_endpoint", "S2_wet_matched", "S3_dry_matched", "S4_strict"]
+    lab = ["as published", "dry endpoint", "wet matched", "dry matched", "strict"]
+    a = a.reindex(order)
+    left = np.zeros(len(a))
+    for col, c, nm in [("down", BLUE, "decrease"), ("indeterminate", "#d0d0d0", "within kit interval"), ("up", ORANGE, "increase")]:
+        v = a[col].to_numpy() / a["n"].to_numpy() * 100
+        ax.barh(lab, v, left=left, color=c, height=0.6, edgecolor="white", lw=1, label=nm)
+        left += v
+    ax.set_xlabel("Paired wells (%)"); ax.set_xlim(0, 100); ax.invert_yaxis()
+    ax.set_title("Decadal arsenic change, field-kit intervals", loc="left")
+    ax.legend(fontsize=6.5, ncol=3, loc="lower center", bbox_to_anchor=(0.5, -0.38)); panel(ax, "d")
+    fig.tight_layout(); fig.savefig(FIGURE_DIR / "rv_F2_comparability.png"); plt.close(fig)
+
+    # ================================================================ F3 seasonal links
+    pp2 = pd.read_csv(T / "pp_T02_bootstrap.csv").query("cohort=='TierB_seasonal'")
+    het = pd.read_csv(T / "pp_T03_zone_heterogeneity.csv").query("cohort=='TierB_seasonal'")
+    lr2 = pd.read_csv(T / "lr_T02_block_bootstrap.csv")
+    VARS = ["Fe", "PO4", "HCO3", "pH", "Eh", "Mn", "NO3"]
+    VLAB = {"PO4": "PO$_4$", "HCO3": "HCO$_3$", "NO3": "NO$_3$"}
+    fig = plt.figure(figsize=(7.2, 6.4))
+    gs = fig.add_gridspec(2, 2, height_ratios=[1.1, 1])
+    # a stability matrix
+    ax = fig.add_subplot(gs[0, :])
+    rows = [("pooled", "all", "All wells")] + [("zone", z, ZLAB[z]) for z in ZONES] + \
+           [("depth", "shallow <=150 m", "Shallow ≤150 m"), ("depth", "deep >150 m", "Deep >150 m")]
+    M = np.full((len(rows), len(VARS)), np.nan); ns = []
+    for i, (st, lev, _) in enumerate(rows):
+        g = pp2[(pp2.stratum == st) & (pp2.level == lev)]
+        ns.append(int(g["n"].iloc[0]) if len(g) else 0)
+        for j, v in enumerate(VARS):
+            r = g[g.variable == v]
+            if len(r):
+                M[i, j] = r["freq_block"].iloc[0]
+    im = ax.imshow(M, cmap="Blues", vmin=0, vmax=1, aspect="auto")
+    for i in range(M.shape[0]):
+        for j in range(M.shape[1]):
+            if np.isfinite(M[i, j]) and M[i, j] >= 0.3:
+                ax.text(j, i, f"{M[i, j]:.2f}", ha="center", va="center", fontsize=7,
+                        color="white" if M[i, j] > 0.6 else INK)
+    ax.set_xticks(range(len(VARS)), [f"Δ{VLAB.get(v, v)}" for v in VARS])
+    ax.set_yticks(range(len(rows)), [f"{r[2]} (n={n})" for r, n in zip(rows, ns)])
+    ax.tick_params(length=0); [s.set_visible(False) for s in ax.spines.values()]
+    null = pp2[(pp2.stratum == "pooled")]["null_adjacency_rate"].iloc[0]
+    ax.set_title(f"Share of 200 spatial-block bootstraps with ΔAs adjacent to each variable"
+                 f"\n(values ≥0.30 shown; permutation-null rate ≈ {null:.2f})", loc="left", fontsize=8)
+    cb_ = fig.colorbar(im, ax=ax, fraction=0.025, pad=0.01); cb_.outline.set_visible(False)
+    panel(ax, "a")
+    # b zone forest plot for Fe and PO4
+    ax = fig.add_subplot(gs[1, 0])
+    yt, yl = [], []
+    y = 0
+    for v in ["Fe", "PO4"]:
+        hz = het[(het.variable == v) & (het.zone.isin(ZONES))]
+        hq = het[(het.variable == v) & (het.zone == "HETEROGENEITY")].iloc[0]
+        for z in ZONES:
+            r = hz[hz.zone == z].iloc[0]
+            ax.errorbar(r.partial_spearman, y, xerr=[[r.partial_spearman - r.ci_lo], [r.ci_hi - r.partial_spearman]],
+                        fmt=ZMRK[z], color=ZCOL[z], ms=5, lw=1.2, capsize=0)
+            yt.append(y); yl.append(f"{ZLAB[z].split()[0]} (n={int(r.n)})"); y += 1
+        ax.text(0.98, y - 4.75, f"Δ{VLAB.get(v, v)}: Cochran Q p = {hq.p_heterogeneity:.2f}", ha="right",
+                va="center", fontsize=7, transform=ax.get_yaxis_transform())
+        y += 0.8
+    ax.axvline(0, color=INK2, lw=0.6)
+    ax.set_ylim(y - 0.4, -1.0)
+    ax.set_yticks(yt, yl); hgrid(ax, "x")
+    ax.set_xlabel("Partial Spearman ρ with ΔAs (95% CI)")
+    ax.set_title("Do zones differ?", loc="left"); panel(ax, "b")
+    # c diff vs log-ratio
+    ax = fig.add_subplot(gs[1, 1])
+    levs = [("all", "All"), ("Z1_Ganges_Tidal", "Z1"), ("Z4_Inland", "Z4"), ("shallow <=150 m", "Shallow")]
+    w = 0.2; xs = np.arange(len(levs))
+    for k, (v, form, col, hatch) in enumerate([("Fe", "diff", BLUE, None), ("Fe", "logratio", BLUE, "////"),
+                                               ("PO4", "diff", ORANGE, None), ("PO4", "logratio", ORANGE, "////")]):
+        vals = []
+        for lev, _ in levs:
+            r = lr2[(lr2.level == lev) & (lr2.form == form) & (lr2.variable == v)]
+            vals.append(r["freq_block"].iloc[0] if len(r) else np.nan)
+        ax.bar(xs + (k - 1.5) * w, vals, w * 0.9, color=col if hatch is None else "white", edgecolor=col,
+               hatch=hatch, lw=0.8, label=f"Δ{VLAB.get(v, v)}, {'difference' if form == 'diff' else 'log ratio'}")
+    ax.set_xticks(xs, [l for _, l in levs]); ax.set_ylim(0, 1); hgrid(ax)
+    ax.set_ylabel("Block-bootstrap adjacency frequency")
+    ax.set_title("Robust to a campaign method change?", loc="left")
+    ax.legend(fontsize=6.3, loc="upper center", ncol=2, bbox_to_anchor=(0.5, -0.12)); panel(ax, "c")
+    fig.tight_layout(); fig.savefig(FIGURE_DIR / "rv_F3_seasonal_links.png"); plt.close(fig)
+
+    # ================================================================ F4 decadal
+    ir4 = pd.read_csv(T / "ir_T04_season_matched_ratios.csv")
+    ca5 = pd.read_csv(T / "ca_T05_paired_change.csv")
+    fig, axs = plt.subplots(1, 3, figsize=(7.2, 3.0))
+    CZ = ZONES[:3]
+    # a dCl across scenarios per zone
+    ax = axs[0]
+    sc = ["S0_as_published", "S1_dry_endpoint", "S2_wet_matched", "S3_dry_matched"]
+    sl = ["as published", "dry endpoint", "wet matched", "dry matched"]
+    for k, z in enumerate(CZ):
+        g = ca5[(ca5.stratum == "zone") & (ca5.level == z) & (ca5.analyte == "Cl")].set_index("scenario").reindex(sc)
+        yy = np.arange(len(sc)) + (k - 1) * 0.22
+        ax.errorbar(g["median_delta"], yy, xerr=[g["median_delta"] - g["ci_lo"], g["ci_hi"] - g["median_delta"]],
+                    fmt=ZMRK[z], color=ZCOL[z], ms=4, lw=1, capsize=0, label=ZLAB[z].split()[0])
+    ax.axvline(0, color=INK2, lw=0.6); ax.set_yticks(range(len(sc)), sl); ax.invert_yaxis()
+    ax.set_xlabel("Median ΔCl (mg L$^{-1}$, 95% CI)"); ax.set_xscale("symlog", linthresh=50)
+    ax.set_xticks([-1000, -300, -100, 0, 100], ["−1000", "−300", "−100", "0", "100"]); ax.minorticks_off()
+    ax.set_title("Chloride, by season pairing", loc="left")
+    ax.legend(fontsize=6.5, loc="upper center", ncol=3, bbox_to_anchor=(0.5, -0.22))
+    hgrid(ax, "x"); panel(ax, "a")
+    # b,c wet-matched Na/Cl and BEX change
+    for ax, v, ttl, xl, letter in [(axs[1], "NaCl_molar", "Na/Cl, wet matched", "Median ΔNa/Cl (molar)", "b"),
+                                   (axs[2], "BEX_meq", "Base-exchange index, wet matched", "Median ΔBEX (meq L$^{-1}$)", "c")]:
+        g = ir4[(ir4.scenario.str.startswith("S2")) & (~ir4.cbe_pass_only) & (ir4.variable == v)]
+        labs = ["pooled"] + CZ
+        nl = []
+        for i, lev in enumerate(labs):
+            r = g[g.level == lev]
+            if not len(r):
+                continue
+            r = r.iloc[0]
+            col = INK if lev == "pooled" else ZCOL[lev]
+            mk = "o" if lev == "pooled" else ZMRK[lev]
+            ax.errorbar(r.median_change, i, xerr=[[r.median_change - r.ci_lo], [r.ci_hi - r.median_change]],
+                        fmt=mk, color=col, ms=5, lw=1.2, capsize=0)
+            nl.append(f"{'All' if lev == 'pooled' else lev[:2]} (n={r.n}){'*' if r.q_bh < 0.05 else ''}")
+        ax.axvline(0, color=INK2, lw=0.6)
+        ax.set_yticks(range(len(nl)), nl); ax.invert_yaxis()
+        ax.set_xlabel(xl); ax.set_title(ttl, loc="left"); hgrid(ax, "x"); panel(ax, letter)
+    fig.tight_layout(); fig.savefig(FIGURE_DIR / "rv_F4_decadal_change.png"); plt.close(fig)
+
+    # ================================================================ S1 classifier
+    cr = pd.read_csv(T / "cr_T02_pooled_auc.csv").query("subset=='all'")
+    fig, axs = plt.subplots(1, 2, figsize=(7.2, 2.8), sharey=True)
+    cfg = [("persist", "As_wet", "Wet-season As only (no model)", GREY),
+           ("published", "RF", "Random forest, as published", BLUE),
+           ("noAs", "RF", "Random forest without wet-season As", ORANGE)]
+    for ax, thr, ttl in [(axs[0], "BD_50", "As > 50 µg L$^{-1}$"), (axs[1], "WHO_10", "As > 10 µg L$^{-1}$")]:
+        for k, (fs, m, lab_, col) in enumerate(cfg):
+            for j, sch in enumerate(["LOZO", "block5"]):
+                r = cr[(cr.threshold == thr) & (cr.scheme == sch) & (cr.featset == fs) & (cr.model == m)].iloc[0]
+                x = j + (k - 1) * 0.22
+                ax.errorbar(x, r.pooled_auc, yerr=[[r.pooled_auc - r.pooled_lo], [r.pooled_hi - r.pooled_auc]],
+                            fmt="o", color=col, ms=5, lw=1.2, capsize=0, label=lab_ if j == 0 else None)
+        ax.set_xticks([0, 1], ["Leave one zone out", "Spatial blocks (5-fold)"])
+        ax.axhline(0.5, color=INK2, lw=0.6, ls="--"); ax.set_ylim(0.45, 0.95); hgrid(ax)
+        ax.set_title(ttl, loc="left")
+    axs[0].set_ylabel("Pooled out-of-fold AUC (95% CI)")
+    axs[1].legend(fontsize=6.5, loc="lower right")
+    panel(axs[0], "a"); panel(axs[1], "b")
+    fig.tight_layout(); fig.savefig(FIGURE_DIR / "rv_S1_classifier.png"); plt.close(fig)
+    print("figures written to", FIGURE_DIR)
+
+
+# ----------------------------------------------------------------------------
+# Step 41 [active] — Supplementary Tables S1-S12 (LaTeX fragments)
+# source: scripts/41_supplementary_tables.py
+# ----------------------------------------------------------------------------
+def step_41():
+    """
+    Paper 4 / Step 41: Supplementary Information tables for the Sci Rep
+    resubmission (Dec 2026). Every table is generated from a CSV written by
+    steps 35-39 and saved as a LaTeX fragment (output/tables/si_*.tex) that
+    Supplementary.tex inputs.
+
+      si_T1_cohort_flow       decadal cohort flow (ca_T01)
+      si_T2_cbe               charge-balance error by campaign (ca_T03)
+      si_T3_spec_grid         As-adjacent sets across 8 PCMCI+ specifications (pp_T01)
+      si_T4_stability         bootstrap stability, primary spec (pp_T02)
+      si_T5_heterogeneity     Cochran's Q per variable (pp_T03)
+      si_T6_logratio          difference vs log-ratio vs CBE-pass (lr_T02[_cbe])
+      si_T7_decadal_change    median decadal change by pairing and zone (ca_T05)
+      si_T8_ion_ratios        Na/Cl and BEX, season-matched (ir_T04)
+      si_T9_classifier        pooled AUC (cr_T02)
+      si_T10_transfer_audit   harmonisation errors behind the withdrawn transfer (static)
+      si_T11_seasonal_as      seasonal change in arsenic by zone and depth (Tier B)
+      si_T12_ion_changes      all major-ion and index changes by zone, with Kruskal-Wallis (ir_T01, ir_T02)
+    """
+    from pathlib import Path
+    import sys
+
+    import numpy as np
+    import pandas as pd
+
+    from scipy import stats  # noqa: E402
+
+    T = TABLE_DIR
+    ZS = {"all": "All", "Z1_Ganges_Tidal": "Z1", "Z2_Meghna_Estuarine": "Z2",
+          "Z3_Chittagong_Coastal": "Z3", "Z4_Inland": "Z4",
+          "shallow <=150 m": "Shallow $\\leq$150\\,m", "deep >150 m": "Deep $>$150\\,m", "pooled": "All"}
+    VT = {"PO4": "PO$_4$", "HCO3": "HCO$_3$", "SO4": "SO$_4$", "NO3": "NO$_3$",
+          "NaCl_molar": "Na/Cl", "BEX_meq": "BEX"}
+
+
+    def esc(x):
+        return str(x).replace("%", "\\%").replace("_", "\\_").replace("&", "\\&")
+
+
+    def write(name, df, colfmt, caption, label):
+        body = df.to_latex(index=False, escape=False, column_format=colfmt, na_rep="--")
+        size = "\\scriptsize\n\\setlength{\\tabcolsep}{3pt}\n" if df.shape[1] >= 8 else "\\footnotesize\n"
+        tex = ("\\begin{table}[!htbp]\n\\centering\n" + size +
+               f"\\caption{{{caption}}}\\label{{{label}}}\n{body}\\end{{table}}\n")
+        (T / f"{name}.tex").write_text(tex)
+        print("wrote", name)
+
+
+    def f(x, d=2):
+        return "--" if pd.isna(x) else f"{x:.{d}f}"
+
+
+    def q(x):
+        return "--" if pd.isna(x) else ("$<$0.001" if x < 0.001 else f"{x:.3f}")
+
+
+    # T1 cohort flow
+    t = pd.read_csv(T / "ca_T01_cohort_flow.csv")
+    t["step"] = t["step"].map(esc)
+    t = t.rename(columns={"step": "Step", "units_or_records": "Records or units", "wells": "Wells"})
+    for c in ["Records or units", "Wells"]:
+        t[c] = t[c].map(lambda v: "--" if pd.isna(v) else f"{int(v):,}")
+    write("si_T1_cohort_flow", t, "lrr",
+          "Flow of the decadal cohort from raw records to paired wells. S0--S4 are the season pairings of the "
+          "comparability audit: S0 as published (2012--13 all against the 2020 wet and 2021 dry mean), S1 2021 dry "
+          "endpoint, S2 wet against 2020 wet, S3 dry against 2021 dry, S4 S1 restricted to matched depth and "
+          "passing charge balance in both epochs. The audit builds pairings from sample-level records and counts 224 S1 "
+          "pairs, while the conditional-independence and ion-ratio analyses use the 223 wells that have a baseline row "
+          "in the matched-wells table.", "tab:flow")
+
+    # T2 CBE
+    t = pd.read_csv(T / "ca_T03_cbe_by_epoch.csv")
+    t = pd.DataFrame({"Set": t["set"].map(esc), "Season": t["season"], "$n$": t["n"],
+                      "Median $|$CBE$|$ (\\%)": t["median_abs_cbe"].map(lambda v: f(v, 1)),
+                      "$>$10\\,\\% (share)": t["share_gt10"].map(f), "$>$20\\,\\% (share)": t["share_gt20"].map(f)})
+    write("si_T2_cbe", t, "llrrrr", "Charge-balance error by campaign and season.", "tab:cbe")
+
+    # T3 specification grid
+    p = pd.read_csv(T / "pp_T01_point_estimates.csv")
+    rows = []
+    for (coh, lev), g in p.groupby(["cohort", "level"], sort=False):
+        r = {"Cohort": "Seasonal" if coh.startswith("TierB") else "Decadal", "Stratum": ZS.get(lev, lev),
+             "$n$": int(g["n"].iloc[0])}
+        for (vs, te, al), h in g.groupby(["varset", "test", "alpha"]):
+            adj = h[h["adjacent"]]["variable"].tolist()
+            key = f"{'R' if vs == 'reduced' else 'F'}/{'rk' if te == 'rank' else 'lin'}/{al:g}"
+            r[key] = ", ".join(VT.get(v, v) for v in adj) or "none"
+        rows.append(r)
+    t = pd.DataFrame(rows)
+    order = ["Cohort", "Stratum", "$n$", "R/rk/0.01", "R/rk/0.05", "R/lin/0.01", "R/lin/0.05",
+             "F/rk/0.01", "F/rk/0.05", "F/lin/0.01", "F/lin/0.05"]
+    write("si_T3_spec_grid", t[order], "llr" + "p{1.25cm}" * 8,
+          "Variables adjacent to the change in arsenic under eight PCMCI+ specifications. R, 14 variables "
+          "(EC and TDS excluded); F, 16 variables; rk, rank-based partial correlation; lin, linear partial "
+          "correlation; 0.01 and 0.05, the PC significance level. R/rk/0.01 is the primary specification.",
+          "tab:specgrid")
+
+    # T4 stability (primary spec)
+    b = pd.read_csv(T / "pp_T02_bootstrap.csv")
+    rows = []
+    for (coh, st, lev), g in b.groupby(["cohort", "stratum", "level"], sort=False):
+        top = g.sort_values("freq_block", ascending=False).head(3)
+        rows.append({"Cohort": "Seasonal" if coh.startswith("TierB") else "Decadal", "Stratum": ZS.get(lev, lev),
+                     "$n$": int(g["n"].iloc[0]), "Blocks": int(g["blocks"].iloc[0]),
+                     "Top variables, iid / block stability": "; ".join(
+                         f"{VT.get(r.variable, r.variable)} {r.freq_iid:.2f}/{r.freq_block:.2f}" for r in top.itertuples()),
+                     "Null rate": f(g["null_adjacency_rate"].iloc[0], 3)})
+    write("si_T4_stability", pd.DataFrame(rows), "llrrp{6.5cm}r",
+          "Bootstrap stability of arsenic links under the primary specification: share of 200 resamples of wells "
+          "(iid) and of 200 resamples of 0.25\\textdegree{} cells (block) in which each variable stayed adjacent to "
+          "the change in arsenic. Null rate: share of 100 permutations (arsenic changes shuffled) giving any link.",
+          "tab:stability")
+
+    # T5 heterogeneity
+    h = pd.read_csv(T / "pp_T03_zone_heterogeneity.csv")
+    rows = []
+    for (coh, v), g in h.groupby(["cohort", "variable"], sort=False):
+        zz = g[g.zone != "HETEROGENEITY"]; hq = g[g.zone == "HETEROGENEITY"].iloc[0]
+        r = {"Cohort": "Seasonal" if coh.startswith("TierB") else "Decadal", "Variable": VT.get(v, v)}
+        for z in ["Z1_Ganges_Tidal", "Z2_Meghna_Estuarine", "Z3_Chittagong_Coastal", "Z4_Inland"]:
+            e = zz[zz.zone == z]
+            r[ZS[z]] = "--" if e.empty else f"{e.partial_spearman.iloc[0]:.2f}"
+        r.update({"$Q$": f(hq.cochran_Q), "df": int(hq["df"]), "$p$": q(hq.p_heterogeneity), "$q$": q(hq.q_bh)})
+        rows.append(r)
+    write("si_T5_heterogeneity", pd.DataFrame(rows), "llrrrrrrrr",
+          "Between-zone heterogeneity of arsenic links. Per-zone partial Spearman correlation of the change in "
+          "arsenic with each variable, conditioned on the pooled adjacency set, and Cochran's $Q$ on "
+          "Fisher-transformed estimates with Benjamini--Hochberg $q$ within cohort.", "tab:het")
+
+    # T6 log ratio and CBE-pass
+    parts = []
+    for sfx, lab in [("", "all wells"), ("_cbe", "CBE pass")]:
+        fp = T / f"lr_T02_block_bootstrap{sfx}.csv"
+        if fp.exists():
+            d = pd.read_csv(fp); d["subset"] = lab; parts.append(d)
+    if parts:
+        d = pd.concat(parts)
+        d = d[d.variable.isin(["Fe", "PO4", "HCO3", "Mn", "Eh", "pH", "NO3"])]
+        piv = d.pivot_table(index=["subset", "level", "n"], columns=["form", "variable"], values="freq_block")
+        rows = []
+        for (sub, lev, n), r in piv.iterrows():
+            row = {"Subset": sub, "Stratum": ZS.get(lev, lev), "$n$": int(n)}
+            for form in ["diff", "logratio"]:
+                for v in ["Fe", "PO4", "HCO3"]:
+                    row[f"{VT.get(v, v)} {'diff' if form == 'diff' else 'log'}"] = f(r.get((form, v), np.nan))
+            rows.append(row)
+        write("si_T6_logratio", pd.DataFrame(rows), "llr" + "r" * 6,
+              "Spatial-block bootstrap stability (200 resamples) of the iron, phosphate and bicarbonate links for "
+              "seasonal changes computed as differences (diff) and as log ratios (log), for all wells and for wells "
+              "passing $|$CBE$|\\leq$10\\,\\% in both seasons.", "tab:logratio")
+
+    # T7 decadal change
+    c = pd.read_csv(T / "ca_T05_paired_change.csv")
+    c = c[c.stratum.isin(["all", "zone"]) & c.analyte.isin(["Cl", "Na", "PO4", "HCO3", "SO4", "EC"])]
+    SCN = {"S0_as_published": "S0", "S1_dry_endpoint": "S1", "S2_wet_matched": "S2", "S3_dry_matched": "S3",
+           "S4_strict": "S4"}
+    c = c[c.scenario.isin(SCN)]
+    c["cell"] = c.apply(lambda r: f"{r.median_delta:.3g} ({q(r.q_bh)})", axis=1)
+    piv = c.pivot_table(index=["analyte", "level"], columns="scenario", values="cell", aggfunc="first")
+    piv = piv.reindex(columns=list(SCN)).reset_index()
+    piv["level"] = piv["level"].map(lambda v: ZS.get(v, v))
+    piv["analyte"] = piv["analyte"].map(lambda v: VT.get(v, v))
+    piv.columns = ["Solute", "Stratum"] + list(SCN.values())
+    write("si_T7_decadal_change", piv, "ll" + "r" * 5,
+          "Median decadal change (mg\\,L$^{-1}$; EC in \\textmu S\\,cm$^{-1}$) with Benjamini--Hochberg $q$ of the Wilcoxon signed-rank test, by "
+          "season pairing (Supplementary Table~\\ref{tab:flow}) and zone.", "tab:decadal")
+
+    # T8 ion ratios
+    r8 = pd.read_csv(T / "ir_T04_season_matched_ratios.csv")
+    r8["Pairing"] = r8["scenario"].str.slice(0, 2) + np.where(r8["cbe_pass_only"], ", CBE pass", "")
+    r8 = pd.DataFrame({"Pairing": r8["Pairing"], "Stratum": r8["level"].map(lambda v: ZS.get(v, v)),
+                       "Variable": r8["variable"].map(lambda v: VT.get(v, v)), "$n$": r8["n"],
+                       "Before": r8["median_before"].map(lambda v: f"{v:.3g}"),
+                       "After": r8["median_after"].map(lambda v: f"{v:.3g}"),
+                       "Change [95\\% CI]": [f"{a:.3g} [{lo:.3g}, {hi:.3g}]" for a, lo, hi in
+                                             zip(r8.median_change, r8.ci_lo, r8.ci_hi)],
+                       "$q$": r8["q_bh"].map(q)})
+    r8 = r8[r8.Variable.isin(["Cl", "Na/Cl", "BEX"])]
+    write("si_T8_ion_ratios", r8, "lllrrrlr",
+          "Chloride (mg\\,L$^{-1}$), molar Na/Cl and base-exchange index (BEX, meq\\,L$^{-1}$) in season-matched "
+          "decadal pairs. S2, 2012--13 wet against 2020 wet; S3, 2012--13 dry against 2021 dry.", "tab:ionratios")
+
+    # T9 classifier
+    k = pd.read_csv(T / "cr_T02_pooled_auc.csv")
+    FS = {"persist": "Wet-season As only", "published": "As published", "noAs": "Without wet-season As"}
+    k = pd.DataFrame({"Subset": k["subset"].map({"all": "All", "cbe_pass": "CBE pass"}),
+                      "Threshold": k["threshold"].map({"BD_50": "50\\,\\textmu g\\,L$^{-1}$", "WHO_10": "10\\,\\textmu g\\,L$^{-1}$"}),
+                      "Validation": k["scheme"].map({"LOZO": "Zone hold-out", "block5": "Spatial blocks"}),
+                      "Inputs": k["featset"].map(FS),
+                      "Model": k["model"].map({"As_wet": "none", "RF": "Random forest", "LogReg": "Logistic"}),
+                      "$n$ (pos.)": [f"{a} ({b})" for a, b in zip(k.n, k.n_pos)],
+                      "AUC [95\\% CI]": [f"{a:.3f} [{lo:.3f}, {hi:.3f}]" for a, lo, hi in
+                                         zip(k.pooled_auc, k.pooled_lo, k.pooled_hi)]})
+    write("si_T9_classifier", k, "lllllrl",
+          "Pooled out-of-fold AUC of dry-season arsenic exceedance from wet-season inputs, with 1,000-sample "
+          "stratified bootstrap intervals.", "tab:classifier")
+
+    # T10 transfer audit (static facts from the code and data audit)
+    t10 = pd.DataFrame([
+        ["NWIS (USA)", "Fe, Mn", "\\textmu g\\,L$^{-1}$ read as mg\\,L$^{-1}$ (factor 1,000)"],
+        ["NWIS (USA)", "TDS", "mg\\,L$^{-1}$ mixed with tons per acre-foot"],
+        ["NWIS (USA)", "NO$_3$", "as N mixed with as NO$_3$"],
+        ["NWIS (USA)", "As, Ca, Fe and others", "sediment results (mg\\,kg$^{-1}$) included"],
+        ["NWIS (USA)", "PO$_4$, Eh", "absent, filled with Bangladesh medians"],
+        ["BRGM ADES (France)", "Eh", "SANDRE 1301 (water temperature) used; Eh is 1330"],
+        ["BRGM ADES (France)", "K", "SANDRE 1337 (chloride) used"],
+        ["BRGM ADES (France)", "U", "SANDRE 1367 (potassium) used"],
+        ["BRGM ADES (France)", "TDS", "SANDRE 1305 (median 2.0; not dissolved solids)"],
+        ["Both", "Inputs", "France used dry-season training features, USA wet-season"],
+    ], columns=["Dataset", "Variable", "Problem"])
+    write("si_T10_transfer_audit", t10, "llp{8cm}",
+          "Harmonisation errors found in the zero-shot transfer of the earlier version, which was withdrawn.",
+          "tab:transfer")
+
+    # T11 seasonal change in arsenic (R3: dAs never summarised)
+    B = pd.read_parquet(PROCESSED_DIR / "tier_B_seasonal_wide.parquet")
+    B["dAs"] = B["As_dry"] - B["As_wet"]
+    B["depth"] = np.where(pd.to_numeric(B["Depth"], errors="coerce") > 150, "deep >150 m", "shallow <=150 m")
+    rng = np.random.default_rng(RANDOM_SEED)
+    rows, ps = [], []
+    for lev, g in [("all", B)] + list(B.groupby("Zone")) + list(B.groupby("depth")):
+        d = g["dAs"].dropna().to_numpy()
+        bs = np.median(rng.choice(d, (2000, len(d))), axis=1)
+        p_ = stats.wilcoxon(d[d != 0]).pvalue
+        ps.append(p_)
+        rows.append({"Stratum": ZS.get(lev, lev), "$n$": len(d),
+                     "Median wet (\\textmu g\\,L$^{-1}$)": f"{g['As_wet'].median():.2f}",
+                     "Median dry": f"{g['As_dry'].median():.2f}",
+                     "Median change [95\\% CI]": f"{np.median(d):.2f} [{np.percentile(bs, 2.5):.2f}, {np.percentile(bs, 97.5):.2f}]",
+                     "Share rising": f"{np.mean(d > 0):.2f}"})
+    o = np.argsort(ps); n = len(ps); qv = np.empty(n)
+    qv[o] = np.minimum.accumulate((np.array(ps)[o] * n / np.arange(1, n + 1))[::-1])[::-1]
+    for r, qq in zip(rows, np.minimum(qv, 1)):
+        r["$q$"] = q(qq)
+    write("si_T11_seasonal_as", pd.DataFrame(rows), "lrrrlrr",
+          "Seasonal change in arsenic, 2020 wet to 2021 dry, by zone and depth class, with a 2,000-sample bootstrap "
+          "interval and Benjamini--Hochberg $q$ of the Wilcoxon signed-rank test.", "tab:seasonalas")
+
+    # T12 all ion changes by zone (R1 comment 3)
+    i1 = pd.read_csv(T / "ir_T01_paired_change.csv")
+    i2 = pd.read_csv(T / "ir_T02_zone_kruskal.csv")
+    i1["cell"] = [f"{m:.3g} [{lo:.3g}, {hi:.3g}]" + ("*" if qq < 0.05 else "") for m, lo, hi, qq in
+                  zip(i1.median_change, i1.ci_lo, i1.ci_hi, i1.q_bh)]
+    piv = i1.pivot_table(index=["cohort", "variable"], columns="level", values="cell", aggfunc="first")
+    cols = ["pooled", "Z1_Ganges_Tidal", "Z2_Meghna_Estuarine", "Z3_Chittagong_Coastal", "Z4_Inland"]
+    piv = piv.reindex(columns=[c for c in cols if c in piv.columns])
+    kw = i2.set_index(["cohort", "variable"])["q_bh"]
+    order = ["Ca", "Mg", "Na", "K", "Cl", "HCO3", "SO4", "NO3", "NaCl_molar", "BEX_meq", "CAI1"]
+    rows = []
+    for coh in ["TierC_decadal", "TierB_seasonal"]:
+        for v in order:
+            if (coh, v) not in piv.index:
+                continue
+            r = {"Cohort": "Decadal (2012--13 to 2021 dry)" if coh.startswith("TierC") else "Seasonal (2020 wet to 2021 dry)",
+                 "Variable": {"CAI1": "CAI-1"}.get(v, VT.get(v, v))}
+            for c in piv.columns:
+                r[ZS.get(c, c)] = piv.loc[(coh, v), c]
+            r["KW $q$"] = q(kw.get((coh, v), np.nan))
+            rows.append(r)
+    write("si_T12_ion_changes", pd.DataFrame(rows).fillna("--"), "ll" + "l" * (len(piv.columns)) + "r",
+          "Median change [95\\% bootstrap interval] in major ions (mg\\,L$^{-1}$), molar Na/Cl, base-exchange index "
+          "(BEX, meq\\,L$^{-1}$) and chloro-alkaline index (CAI-1), by zone. Asterisks mark Wilcoxon signed-rank $q<0.05$ "
+          "(Benjamini--Hochberg within stratum). KW $q$: Kruskal--Wallis test of between-zone difference, "
+          "Benjamini--Hochberg within cohort. Decadal values use the 2021 dry endpoint and are affected by the 2021 dry "
+          "campaign offset described in the main text, so Supplementary Table~8 gives the season-matched comparison.",
+          "tab:ionchanges")
+
+
 
 # ============================================================================
 # Step registry + CLI dispatcher
@@ -14723,11 +16655,11 @@ STEPS = [
     ('01', step_01, 'Build three-tier cohort (Tier A/B/C) from Paper-3 sources', 'active'),
     ('02', step_02, 'Zone assignment + QC (CBE, coverage, dedup)', 'active'),
     ('03', step_03, 'EDA: seasonal/decadal Wilcoxon, zone deltas, salinity-redox', 'active'),
-    ('04', step_04, 'Layer 2: pooled PCMCI DAGs + pre-registered hypothesis tests', 'active'),
-    ('05', step_05, 'PCMCI robustness: 200-bootstrap, alpha sweep, NOTEARS triangulation', 'active'),
-    ('06', step_06, 'Zone-stratified PCMCI (H1 mechanism portfolio)', 'active'),
+    ('04', step_04, 'Layer 2: pooled PCMCI DAGs + pre-registered hypothesis tests', 'withdrawn'),
+    ('05', step_05, 'PCMCI robustness: 200-bootstrap, alpha sweep, NOTEARS triangulation', 'withdrawn'),
+    ('06', step_06, 'Zone-stratified PCMCI (H1 mechanism portfolio)', 'withdrawn'),
     ('07', step_07, 'Layer 1: PHREEQC saturation indices (P2) [needs phreeqpy; output shipped]', 'provenance'),
-    ('08', step_08, 'SI-augmented PCMCI (seasonal/decadal)', 'active'),
+    ('08', step_08, 'SI-augmented PCMCI (seasonal/decadal)', 'withdrawn'),
     ('09', step_09, 'Unified well coordinates (input to GEE driver extraction)', 'provenance'),
     ('10', step_10, 'GEE driver extraction [needs Earth Engine acct; output shipped]', 'provenance'),
     ('11', step_11, 'Seasonal-baseline correction of GEE drivers [runs on the raw .bak]', 'provenance'),
@@ -14737,26 +16669,35 @@ STEPS = [
     ('15', step_15, 'MAGNET multi-relational regression', 'deprecated'),
     ('16', step_16, 'MAGNET zone-context regression', 'deprecated'),
     ('17', step_17, 'MAGNET multi-tier B->A pretrain (pretrain hurt)', 'deprecated'),
-    ('18', step_18, 'MAGNET v3 endpoint classifier (headline architecture)', 'active'),
+    ('18', step_18, 'MAGNET v3 endpoint classifier (headline architecture)', 'withdrawn'),
     ('19', step_19, 'MAGNET PHREEQC-SI multitask (hurt classification; negative result)', 'deprecated'),
     ('20', step_20, 'Three-way attribution (As-INCLUDED leakage variant)', 'deprecated'),
-    ('20b', step_20b, 'H2 three-way attribution convergence (As-leakage controlled)', 'active'),
-    ('21', step_21, '2030 projection compute (raw probs; reframed to ranks by 21b — required upstream of P1)', 'active'),
-    ('21b', step_21b, 'P1 2030 rank-based projection (headline)', 'active'),
+    ('20b', step_20b, 'H2 three-way attribution convergence (As-leakage controlled)', 'withdrawn'),
+    ('21', step_21, '2030 projection compute (raw probs; reframed to ranks by 21b — required upstream of P1)', 'withdrawn'),
+    ('21b', step_21b, 'P1 2030 rank-based projection (headline)', 'withdrawn'),
     ('22', step_22, 'BRGM transfer (As-INCLUDED leakage variant, AUC=1.0 artefact)', 'deprecated'),
-    ('22b', step_22b, 'H3 BRGM zero-shot transfer (As-leakage controlled)', 'active'),
-    ('23', step_23, 'H3 USGS NWIS zero-shot transfer', 'active'),
-    ('24', step_24, 'H3 NWIS regime-stratified transfer (Mississippi positive control)', 'active'),
-    ('25', step_25, 'H3 Bangladesh<->BRGM attribution comparison (PO4 mis-application)', 'active'),
-    ('26', step_26, 'H3 BRGM regime-stratified transfer (two-continent)', 'active'),
-    ('27', step_27, 'Manuscript figure rebuild (two-continent summary etc.)', 'active'),
-    ('28', step_28, 'Figure restyle: DAGs', 'active'),
-    ('29', step_29, 'Figure restyle: PHREEQC paired-SI lollipop', 'active'),
-    ('30', step_30, 'Figure restyle: merged Fig 2', 'active'),
-    ('31', step_31, 'Figure restyle: two-continent summary', 'active'),
+    ('22b', step_22b, 'H3 BRGM zero-shot transfer (As-leakage controlled)', 'withdrawn'),
+    ('23', step_23, 'H3 USGS NWIS zero-shot transfer', 'withdrawn'),
+    ('24', step_24, 'H3 NWIS regime-stratified transfer (Mississippi positive control)', 'withdrawn'),
+    ('25', step_25, 'H3 Bangladesh<->BRGM attribution comparison (PO4 mis-application)', 'withdrawn'),
+    ('26', step_26, 'H3 BRGM regime-stratified transfer (two-continent)', 'withdrawn'),
+    ('27', step_27, 'Manuscript figure rebuild (two-continent summary etc.)', 'withdrawn'),
+    ('28', step_28, 'Figure restyle: DAGs', 'withdrawn'),
+    ('29', step_29, 'Figure restyle: PHREEQC paired-SI lollipop', 'withdrawn'),
+    ('30', step_30, 'Figure restyle: merged Fig 2', 'withdrawn'),
+    ('31', step_31, 'Figure restyle: two-continent summary', 'withdrawn'),
     ('32', step_32, 'Packaging: merge main figures into Figure_1-4.png for the journal portal (needs the manuscript figure folder)', 'packaging'),
-    ('33', step_33, 'Figure restyle: attribution heatmap (noAs)', 'active'),
-    ('34', step_34, 'Build SI edge-list table', 'active'),
+    ('33', step_33, 'Figure restyle: attribution heatmap (noAs)', 'withdrawn'),
+    ('34', step_34, 'Build SI edge-list table', 'withdrawn'),
+    ('35', step_35, 'Comparability audit: cohort flow, sampling calendar, CBE, season-matched paired change, arsenic intervals', 'active'),
+    ('36', step_36, 'PCMCI+ (tau=0) primary spec + 8-spec grid, block bootstrap, permutation null, zone/depth heterogeneity', 'active'),
+    ('37', step_37, 'Classifier audit: persistence baseline, LOZO vs spatial-block AUC, SHAP vs within-zone null (100 draws)', 'active'),
+    ('37n', step_37n, 'Classifier audit with 1000-draw SHAP null (reported in SI)', 'active'),
+    ('38', step_38, 'Ion ratios: Na/Cl, BEX, CAI-1; season-matched decadal comparisons', 'active'),
+    ('39', step_39, 'Log-ratio change vs difference form (method-bias check), block bootstrap', 'active'),
+    ('39c', step_39c, 'Log-ratio check restricted to wells passing |CBE|<=10% in both seasons', 'active'),
+    ('40', step_40, 'Resubmission figures (Figs 1-4, Fig S1)', 'active'),
+    ('41', step_41, 'Supplementary Tables S1-S12 (LaTeX fragments)', 'active'),
 ]
 
 
@@ -14783,7 +16724,7 @@ def main(argv=None):
     g.add_argument("--all", action="store_true", help="run every step in order")
     g.add_argument("--list", action="store_true", help="list steps and exit")
     ap.add_argument("--active", action="store_true",
-                    help="with --all/--from: also skip steps flagged 'deprecated'")
+                    help="with --all/--from: skip steps flagged 'deprecated' or 'withdrawn'")
     ap.add_argument("--include-provenance", action="store_true",
                     help="with --all/--from: also run 'provenance' steps (07 PHREEQC, "
                          "09-11 GEE driver build) that regenerate shipped processed files")
@@ -14792,7 +16733,8 @@ def main(argv=None):
     ids = [s[0] for s in STEPS]
     by_id = {s[0]: s for s in STEPS}
 
-    flags = {"active": "  ", "deprecated": "D ", "provenance": "P ", "packaging": "K "}
+    flags = {"active": "  ", "deprecated": "D ", "withdrawn": "W ",
+             "provenance": "P ", "packaging": "K "}
     if args.list or (not args.step and not args.from_ and not args.all):
         print("Paper 4 pipeline steps:")
         for sid, func, desc, status in STEPS:
@@ -14802,6 +16744,9 @@ def main(argv=None):
               "(07 PHREEQC engine, 09-11 Google Earth Engine).")
         print("  D = deprecated/ablation branch: documented in the paper, "
               "not a headline result.")
+        print("  W = withdrawn: analyses of the earlier submission that the revised paper "
+              "withdraws\n      (zone portfolio, MAGNET, PHREEQC, 2030 projection, external "
+              "transfer). Kept\n      for transparency; skipped with --active.")
         print("  K = packaging: composes manuscript figures for the journal upload "
               "portal;\n      needs the manuscript figure folder. Run explicitly with --step.")
         print("  --all and --from skip P, K (always) and D (with --active) by default;"
@@ -14839,8 +16784,8 @@ def main(argv=None):
                   f"run explicitly with --step when the manuscript figure folder is present.")
             continue
         # deprecated ablation branches run by default; --active skips them.
-        if status == "deprecated" and args.active:
-            print(f"--- skipping deprecated step {sid} ({s[2]})")
+        if status in ("deprecated", "withdrawn") and args.active:
+            print(f"--- skipping {status} step {sid} ({s[2]})")
             continue
         _run(s[0], s[1], s[2])
 
