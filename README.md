@@ -13,7 +13,9 @@ for transparency and are flagged **`W` withdrawn** (see §3). The code as first
 submitted is tagged `v1-natwater-submission`.
 
 - **Code**: this repository (single entry point `paper4_pipeline.py`).
-- **Data**: archived on Zenodo (`data/` below). Unpack it into the repo root.
+- **Data**: archived on Zenodo, https://doi.org/10.5281/zenodo.25401280
+  (`data/` below). Unpack it into the repo root. Concept DOI for all versions:
+  10.5281/zenodo.21176218.
 
 ---
 
