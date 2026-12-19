@@ -5,8 +5,7 @@ paper4_pipeline.py
 ==================
 Single-file analysis pipeline for:
 
-  "Seasonal iron-arsenic coupling and decadal freshening in coastal Bangladesh
-   groundwater: a comparability-audited repeat-sampling study"
+  "Iron-coupled arsenic mobilization in coastal Bangladesh groundwater"
   (Scientific Reports resubmission; supersedes the earlier "regime-specific
    mechanism portfolio" version, whose steps are kept and flagged 'withdrawn')
 

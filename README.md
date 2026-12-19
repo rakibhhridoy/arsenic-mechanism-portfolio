@@ -1,8 +1,6 @@
-# Seasonal iron–arsenic coupling and decadal freshening in coastal Bangladesh groundwater
+# Iron-coupled arsenic mobilization in coastal Bangladesh groundwater
 
-Reproduction package for the manuscript *"Seasonal iron–arsenic coupling and
-decadal freshening in coastal Bangladesh groundwater: a comparability-audited
-repeat-sampling study"* (resubmitted to *Scientific Reports*). It reproduces
+Reproduction package for the manuscript *"Iron-coupled arsenic mobilization in coastal Bangladesh groundwater"* (resubmitted to *Scientific Reports*). It reproduces
 every statistic, table and figure in the revised manuscript and its
 Supplementary Information, starting from the source data.
 
